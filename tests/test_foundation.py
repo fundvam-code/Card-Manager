@@ -184,3 +184,19 @@ def test_photo_upload_retry_and_private_thumbnail(api):
         assert image.size == (640, 480)
     client.cookies.clear()
     assert client.get(url).status_code == 401
+
+
+def test_login_rate_limit_ignores_spoofed_proxy_header(api, monkeypatch):
+    client, _ = api
+    monkeypatch.setattr("card_manager.login_guard.monotonic", lambda: 120.0)
+    monkeypatch.setattr("card_manager.main.verify_password", lambda *_: False)
+    for i in range(10):
+        response = client.post(
+            "/auth/login",
+            headers={"X-Card-Manager-Client-IP": f"192.0.2.{i + 1}"},
+            json={"username": "manager", "password": "incorrect"},
+        )
+        assert response.status_code == 401
+    response = login(client, password="incorrect")
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "60"

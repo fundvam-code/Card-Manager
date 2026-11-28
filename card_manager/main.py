@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints
@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from card_manager.catalog import create_catalog_router
 from card_manager.db import database_engine
+from card_manager.login_guard import LoginGuard
 from card_manager.models import editions, photos, sessions, stock_items, users
 from card_manager.security import normalize_username, token_hash, verify_password
 
@@ -42,7 +43,9 @@ def create_app(
     engine: Engine | None = None,
     secure_cookie: bool = True,
     photo_storage: Path | None = None,
+    trust_client_ip_header: bool = False,
 ) -> FastAPI:
+    login_guard = LoginGuard()
     storage = photo_storage or Path(os.environ.get("CARD_MANAGER_PHOTOS_DIR", "var/photos"))
     web_dist = Path(os.environ.get("CARD_MANAGER_WEB_DIST", "web/dist"))
 
@@ -100,6 +103,7 @@ def create_app(
     @api.post("/auth/login")
     def login(
         credentials: Credentials,
+        request: Request,
         response: Response,
         content_type: Annotated[str | None, Header()] = None,
         previous_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
@@ -110,13 +114,17 @@ def create_app(
             username = normalize_username(credentials.username)
         except ValueError as exc:
             raise unauthorized() from exc
-        with api.state.engine.connect() as connection:
-            row = connection.execute(
-                select(*account_columns, users.c.password_hash, users.c.active)
-                .where(users.c.username == username)
-            ).mappings().one_or_none()
-        if not verify_password(credentials.password, row["password_hash"] if row else DUMMY_HASH):
-            raise unauthorized()
+        client_ip = request.client.host if request.client else "unknown"
+        if trust_client_ip_header:
+            client_ip = request.headers.get("X-Card-Manager-Client-IP", client_ip)
+        with login_guard.attempt(client_ip):
+            with api.state.engine.connect() as connection:
+                row = connection.execute(
+                    select(*account_columns, users.c.password_hash, users.c.active)
+                    .where(users.c.username == username)
+                ).mappings().one_or_none()
+            if not verify_password(credentials.password, row["password_hash"] if row else DUMMY_HASH):
+                raise unauthorized()
         if row is None or not row["active"]:
             raise unauthorized()
 
@@ -177,4 +185,7 @@ def create_app(
     return api
 
 
-application = create_app(secure_cookie=os.environ.get("CARD_MANAGER_COOKIE_SECURE", "true") != "false")
+application = create_app(
+    secure_cookie=os.environ.get("CARD_MANAGER_COOKIE_SECURE", "true") != "false",
+    trust_client_ip_header=os.environ.get("CARD_MANAGER_TRUST_CLIENT_IP_HEADER") == "true",
+)

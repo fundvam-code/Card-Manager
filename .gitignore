@@ -8,3 +8,4 @@ __pycache__/
 var/
 web/node_modules/
 web/dist/
+!.env.server.example

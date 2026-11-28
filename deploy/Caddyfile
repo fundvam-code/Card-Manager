@@ -1,0 +1,44 @@
+{
+	default_sni {$CARD_MANAGER_PUBLIC_HOST}
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+http://{$CARD_MANAGER_PUBLIC_HOST} {
+	respond 404
+}
+
+https://{$CARD_MANAGER_PUBLIC_HOST}:8443 {
+	tls {
+		issuer acme {
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		-Server
+	}
+
+	@hidden path /docs /docs/* /redoc /redoc/* /openapi.json
+	respond @hidden 404
+
+	request_body /auth/login {
+		max_size 4096
+	}
+
+	@photo_upload {
+		method PUT
+		path /catalog/items/*/photos/*
+	}
+	request_body @photo_upload {
+		max_size 12582912
+	}
+	reverse_proxy api:8000 {
+		header_up X-Card-Manager-Client-IP {remote_host}
+	}
+}

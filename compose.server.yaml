@@ -1,0 +1,30 @@
+services:
+  db:
+    restart: unless-stopped
+
+  api:
+    environment:
+      CARD_MANAGER_COOKIE_SECURE: "true"
+      CARD_MANAGER_TRUST_CLIENT_IP_HEADER: "true"
+    ports: !reset []
+    restart: unless-stopped
+
+  https:
+    image: caddy:2-alpine
+    environment:
+      CARD_MANAGER_PUBLIC_HOST: ${CARD_MANAGER_PUBLIC_HOST:?Set the public IPv4 address}
+    ports:
+      - "8080:80"
+      - "8443:8443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls-data:/data
+      - tls-config:/config
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  tls-data:
+  tls-config:

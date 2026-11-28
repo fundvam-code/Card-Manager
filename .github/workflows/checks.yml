@@ -20,6 +20,12 @@ jobs:
       - run: python -m pip install '.[test]'
       - run: python -m pytest -q
       - run: docker compose --env-file .env.example config --quiet
+      - name: Validate server ports and the HTTPS configuration
+        run: |
+          docker compose --env-file .env.server.example -f compose.yaml -f compose.server.yaml config --format json |
+            python -c 'import json, sys; services=json.load(sys.stdin)["services"]; assert not services["api"].get("ports"); assert not services["db"].get("ports"); assert {p["published"] for p in services["https"]["ports"]} == {"8080", "8443"}'
+          docker compose --env-file .env.server.example -f compose.yaml -f compose.server.yaml \
+            run --rm --no-deps -T https caddy validate --config /etc/caddy/Caddyfile
       - run: docker compose --env-file .env.example up --build -d
       - run: |
           curl --fail --show-error --retry 10 --retry-all-errors --retry-delay 2 http://127.0.0.1:8096/healthz

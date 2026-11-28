@@ -8,6 +8,7 @@ on:
       - .dockerignore
       - Dockerfile
       - compose.yaml
+      - compose.server.yaml
       - alembic.ini
       - pyproject.toml
       - card_manager/**
