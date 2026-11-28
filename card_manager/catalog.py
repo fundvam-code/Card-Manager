@@ -8,21 +8,24 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 from sqlalchemy import insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
+from card_manager.descriptions import DescriptionSource
 from card_manager.models import editions, photos, stock_items
 from card_manager.photo_storage import add_photo_routes
+from card_manager.pricing import PriceResearch
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
 Text180 = Annotated[str, StringConstraints(strip_whitespace=True, max_length=180)]
 
 
-class EditionInput(BaseModel):
-    title: Title
+class EditionFields(BaseModel):
+    title: Title | None = None
     author: Text180 | None = None
     isbn: Annotated[str, StringConstraints(max_length=32)] | None = None
     publisher: Text180 | None = None
     year: Annotated[int, Field(ge=1, le=2100)] | None = None
     binding: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] | None = None
     pages: Annotated[int, Field(ge=1, le=100_000)] | None = None
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=700)] | None = None
 
     @field_validator("isbn")
     @classmethod
@@ -42,14 +45,29 @@ class EditionInput(BaseModel):
         raise ValueError("Проверьте ISBN и контрольную цифру")
 
 
-class Edition(EditionInput):
+class EditionInput(EditionFields):
+    title: Title
+
+
+class Edition(EditionFields):
     id: str
+    description_source: DescriptionSource | None = None
 
 
-class StockInput(BaseModel):
+Location = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+Quantity = Annotated[int, Field(ge=0, le=1_000_000)]
+
+
+class StockFields(BaseModel):
+    condition: Title | None = None
+    location: Location | None = None
+    quantity: Quantity | None = None
+
+
+class StockInput(StockFields):
     condition: Title
-    location: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-    quantity: Annotated[int, Field(ge=0, le=1_000_000)]
+    location: Location
+    quantity: Quantity
 
 
 class CreateStock(StockInput):
@@ -67,11 +85,16 @@ class ChangeStock(StockInput):
     version: Annotated[int, Field(ge=1)]
 
 
-class StockItem(StockInput):
+class StoredPriceResearch(PriceResearch):
+    median_rub: int | None = None
+
+
+class StockItem(StockFields):
     id: str
     version: int
     edition: Edition
     photo_ids: list[str]
+    price_research: StoredPriceResearch | None = None
 
 
 def require_write_header(x_card_manager_request: Annotated[str, Header()]):
@@ -114,6 +137,7 @@ def _read_items(connection, query):
             **{field: record._mapping[stock_items.c[field]] for field in ("id", "condition", "location", "quantity", "version")},
             edition=Edition(**{col.name: record._mapping[col] for col in editions.c}),
             photo_ids=photo_map[record._mapping[stock_items.c.id]],
+            price_research=record._mapping[stock_items.c.price_research],
         )
         for record in records
     ]
@@ -156,7 +180,8 @@ def create_catalog_router(current_account, storage: Path) -> APIRouter:
     @router.put("/items/{item_id}", dependencies=write)
     def create_item(item_id: UUID, supplied: CreateStock, request: Request, account=Depends(current_account)) -> StockItem:
         key = str(item_id)
-        fingerprint = hashlib.sha256(supplied.model_dump_json().encode()).hexdigest()
+        exclude = {"edition": {"description"}} if supplied.edition and supplied.edition.description is None else None
+        fingerprint = hashlib.sha256(supplied.model_dump_json(exclude=exclude).encode()).hexdigest()
         engine = request.app.state.engine
         try:
             with engine.begin() as connection:
@@ -190,10 +215,16 @@ def create_catalog_router(current_account, storage: Path) -> APIRouter:
     def edit_item(item_id: UUID, supplied: ChangeStock, request: Request) -> StockItem:
         key = str(item_id)
         with request.app.state.engine.begin() as connection:
+            values = supplied.model_dump(exclude={"version"})
+            current = connection.execute(select(stock_items.c.condition, stock_items.c.price_research).where(
+                stock_items.c.id == key, stock_items.c.version == supplied.version,
+            )).mappings().one_or_none()
+            if current and current["price_research"] and (current["condition"] or "").casefold() != supplied.condition.casefold():
+                values["price_research"] = PriceResearch(status="identity_changed").evidence()
             changed = connection.execute(
                 update(stock_items)
                 .where(stock_items.c.id == key, stock_items.c.version == supplied.version)
-                .values(**supplied.model_dump(exclude={"version"}), version=stock_items.c.version + 1)
+                .values(**values, version=stock_items.c.version + 1)
             )
             if not changed.rowcount:
                 if connection.scalar(select(stock_items.c.id).where(stock_items.c.id == key)) is None:

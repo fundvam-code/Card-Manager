@@ -1,4 +1,4 @@
-export type PendingPhoto = {id: string; itemId: string; userId: number; file: File; captureSide?: string}
+export type PendingPhoto = {id: string; itemId: string; userId: number; file: File; captureSide?: string; capturePhotoId?: string}
 
 function openQueue(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {

@@ -95,8 +95,13 @@ def create_app(
     def ready():
         try:
             with api.state.engine.connect() as connection:
-                for table in (users, sessions, editions, stock_items, photos, scan_jobs, scan_photos):
-                    connection.execute(select(table.c[0]).limit(1))
+                required_columns = (
+                    (users.c.id,), (sessions.c.token_hash,), (editions.c.description_source,),
+                    (stock_items.c.price_research,), (photos.c.id,),
+                    (scan_jobs.c.has_damage, scan_jobs.c.rerun_version), (scan_photos.c.photo_id,),
+                )
+                for columns in required_columns:
+                    connection.execute(select(*columns).limit(1))
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=503, detail="База данных недоступна") from exc
         return {"status": "ready"}

@@ -6,6 +6,7 @@ import type {Account, Edition, Stock} from './api'
 import {enqueuePhoto, pendingPhotos, removePhoto} from './queue'
 import type {PendingPhoto} from './queue'
 import {ScanPanel} from './scan'
+import {DescriptionAttribution, PriceEvidence} from './pricing'
 import './style.css'
 
 const PAGE_SIZE = 24
@@ -76,6 +77,9 @@ function App() {
 
 function Catalog({account}: {account: Account}) {
   const [scanning, setScanning] = useState(false)
+  const [scanToOpen, setScanToOpen] = useState<string | null>(null)
+  const [rerunState, setRerunState] = useState<string | null>(null)
+  const [rerunBusy, setRerunBusy] = useState(false)
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
   const [items, setItems] = useState<Stock[]>([])
@@ -163,13 +167,41 @@ function Catalog({account}: {account: Account}) {
   }
 
   const active = editing && editing !== 'new' ? editing : null
+  const activeId = active?.id
+  useEffect(() => {
+    const controller = new AbortController()
+    setRerunState(null)
+    if (activeId) {
+      void api<{status: string}>(`/scan/jobs/${activeId}`, {signal: controller.signal})
+        .then(value => {if (!controller.signal.aborted) setRerunState(value.status)})
+        .catch(() => {})
+    }
+    return () => controller.abort()
+  }, [activeId, scanning])
 
-  if (scanning) return <ScanPanel account={account}
-    onClose={() => setScanning(false)}
+  async function openRerun(id: string) {
+    if (rerunState === 'saved' &&
+        !window.confirm('Создать новый черновик ИИ с нуля по сохранённым фотографиям?')) return
+    setRerunBusy(true)
+    setNotice('')
+    try {
+      if (rerunState === 'saved') await api(`/scan/jobs/${id}/rerun`, {method: 'POST'})
+      setScanToOpen(id)
+      setScanning(true)
+    } catch (error) {
+      setNotice(message(error))
+    } finally {
+      setRerunBusy(false)
+    }
+  }
+
+  if (scanning) return <ScanPanel account={account} initialId={scanToOpen}
+    onClose={() => {setScanToOpen(null); setScanning(false)}}
     onSaved={async id => {
       const item = await api<Stock>(`/catalog/items/${id}`)
       setEditing(item)
       setRevision(old => old + 1)
+      setScanToOpen(null)
       setScanning(false)
     }} />
 
@@ -198,9 +230,20 @@ function Catalog({account}: {account: Account}) {
     </section>}
     {editing ? <section className="panel">
       <div className="section-head">
-        <h2>{active ? active.edition.title : 'Новая карточка'}</h2>
-        <button className="secondary compact" onClick={() => setEditing(null)}>К каталогу</button>
+        <h2>{active ? active.edition.title ?? 'Без названия' : 'Новая карточка'}</h2>
+        <div className="photo-buttons">
+          {active && rerunState && rerunState !== 'draft' && <button className="secondary compact" disabled={rerunBusy}
+            onClick={() => void openRerun(active.id)}>
+            {rerunState === 'saved' ? 'Прогнать ИИ заново' : 'Открыть прогон ИИ'}
+          </button>}
+          <button className="secondary compact" onClick={() => setEditing(null)}>К каталогу</button>
+        </div>
       </div>
+      {active?.edition.description && <>
+        <p className="recognized-text">{active.edition.description}</p>
+        <DescriptionAttribution source={active.edition.description_source} />
+      </>}
+      {active && <PriceEvidence prices={active.price_research} />}
       <StockForm key={active ? `${active.id}:${active.version}` : 'new'} item={active}
         onSaved={saved => {setEditing(saved); setRevision(old => old + 1)}}
         onReload={() => active && refreshItem(active.id).catch(error => setNotice(message(error)))} />
@@ -234,11 +277,11 @@ function Catalog({account}: {account: Account}) {
         {items.map(item => <li className="entry" key={item.id}>
           {item.photo_ids[0] && <img className="cover" alt="" loading="lazy" src={photoUrl(item.id, item.photo_ids[0], true)} />}
           <div className="entry-main">
-            <button className="entry-title" onClick={() => {setEditing(item); setNotice('')}}>{item.edition.title}</button>
+            <button className="entry-title" onClick={() => {setEditing(item); setNotice('')}}>{item.edition.title ?? 'Без названия'}</button>
             {item.edition.author && <p>{item.edition.author}</p>}
-            <p>{item.location} · {item.condition}</p>
+            <p>{[item.location, item.condition].filter(Boolean).join(' · ')}</p>
           </div>
-          <span className="quantity">{item.quantity} шт.</span>
+          {item.quantity !== null && <span className="quantity">{item.quantity} шт.</span>}
         </li>)}
       </ul>}
       {(page > 0 || more) && <nav className="pagination" aria-label="Страницы каталога">
@@ -320,7 +363,7 @@ function StockForm({item, onSaved, onReload}: {
   const savedEdition = item?.edition ?? edition
   return <form onSubmit={save}>
     {savedEdition ? <div className="edition">
-      <strong>{savedEdition.title}</strong>
+      <strong>{savedEdition.title ?? 'Без названия'}</strong>
       <p>{[savedEdition.author, savedEdition.publisher, savedEdition.year, savedEdition.isbn].filter(Boolean).join(' · ')}</p>
       {!item && <button type="button" className="plain" onClick={() => setEdition(null)}>Заполнить другое издание</button>}
     </div> : <>
@@ -343,9 +386,9 @@ function StockForm({item, onSaved, onReload}: {
       </div>
     </>}
     <div className="fields">
-      <label>Состояние<input name="condition" maxLength={240} defaultValue={item?.condition} required /></label>
-      <label>Место хранения<input name="location" maxLength={160} defaultValue={item?.location} required /></label>
-      <label>Остаток, шт.<input name="quantity" type="number" min={0} max={1000000} defaultValue={item?.quantity ?? 1} required /></label>
+      <label>Состояние<input name="condition" maxLength={240} defaultValue={item?.condition ?? ''} required /></label>
+      <label>Место хранения<input name="location" maxLength={160} defaultValue={item?.location ?? ''} required /></label>
+      <label>Остаток, шт.<input name="quantity" type="number" min={0} max={1000000} defaultValue={item ? item.quantity ?? '' : 1} required /></label>
     </div>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="actions">

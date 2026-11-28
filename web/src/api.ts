@@ -1,22 +1,36 @@
 export type Account = {id: number; username: string; role: string}
+export type DescriptionSource = {
+  source: string; url?: string | null; edition_id?: string | null
+}
+
 export type Edition = {
   id: string
-  title: string
+  title: string | null
   author: string | null
   isbn: string | null
   publisher: string | null
   year: number | null
   binding: string | null
   pages: number | null
+  description: string | null
+  description_source: DescriptionSource | null
 }
+export type PriceResearch = {
+  status: 'found' | 'not_found' | 'disabled' | 'unavailable' | 'identity_changed'
+  checked_on: string | null
+  median_rub: number | null
+  offers: {source: string; url: string; price_rub: number; condition: 'new' | 'used'}[]
+}
+
 export type Stock = {
   id: string
   version: number
-  condition: string
-  location: string
-  quantity: number
+  condition: string | null
+  location: string | null
+  quantity: number | null
   edition: Edition
   photo_ids: string[]
+  price_research: PriceResearch | null
 }
 export class RequestError extends Error {
   constructor(message: string, public status: number) { super(message) }

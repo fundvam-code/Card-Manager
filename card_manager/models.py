@@ -24,13 +24,15 @@ editions = Table(
     "editions",
     metadata,
     Column("id", String(36), primary_key=True),
-    Column("title", String(240), nullable=False),
+    Column("title", String(240)),
     Column("author", String(180)),
     Column("isbn", String(13), index=True),
     Column("publisher", String(180)),
     Column("year", Integer),
     Column("binding", String(80)),
     Column("pages", Integer),
+    Column("description", String(700)),
+    Column("description_source", JSON),
 )
 
 stock_items = Table(
@@ -38,12 +40,13 @@ stock_items = Table(
     metadata,
     Column("id", String(36), primary_key=True),
     Column("edition_id", ForeignKey("editions.id"), nullable=False, index=True),
-    Column("condition", String(240), nullable=False),
-    Column("location", String(160), nullable=False),
-    Column("quantity", Integer, nullable=False),
+    Column("condition", String(240)),
+    Column("location", String(160)),
+    Column("quantity", Integer),
     Column("version", Integer, nullable=False),
     Column("created_by", ForeignKey("users.id"), nullable=False),
     Column("create_hash", String(64), nullable=False),
+    Column("price_research", JSON),
     CheckConstraint("quantity >= 0", name="stock_quantity_nonnegative"),
 )
 
@@ -69,6 +72,8 @@ scan_jobs = Table(
     Column("lease", String(36)),
     Column("expires_at", BigInteger),
     Column("proposal", JSON),
+    Column("has_damage", Boolean),
+    Column("rerun_version", Integer),
     Column("error", String(300)),
     CheckConstraint(
         "status IN ('draft', 'queued', 'running', 'ready', 'failed', 'saved')",
@@ -81,6 +86,8 @@ scan_photos = Table(
     metadata,
     Column("scan_id", ForeignKey("scan_jobs.id", ondelete="CASCADE"), primary_key=True),
     Column("side", String(20), primary_key=True),
+    Column("photo_id", String(36), primary_key=True),
+    Column("created_at", BigInteger, nullable=False),
     Column("digest", String(64), nullable=False),
     Column("media_type", String(24), nullable=False),
 )

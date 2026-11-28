@@ -277,3 +277,85 @@ def test_expired_scan_lease_cannot_complete_a_reissued_job(api, monkeypatch):
     assert reissued["id"] == initial["id"] and reissued["lease"] != initial["lease"]
     old = {"lease": initial["lease"], "error": "old response"}
     assert client.post(f"/worker/{job_id}/complete", headers=worker, json=old).status_code == 409
+
+
+def test_optional_scan_fields_multiple_damage_and_rerun(api, monkeypatch):
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    worker = {"Authorization": f"Bearer {token}"}
+    assert login(client).status_code == 200
+    job_id = str(uuid4())
+    url = f"/scan/jobs/{job_id}"
+    assert client.put(url, headers=WRITE).status_code == 200
+    first_id, second_id = str(uuid4()), str(uuid4())
+    assert client.put(f"{url}/photos/front", headers=WRITE, content=scan_photo("red")).status_code == 200
+    for id_value, colour in ((first_id, "blue"), (second_id, "green")):
+        assert client.put(f"{url}/photos/defects/{id_value}", headers=WRITE, content=scan_photo(colour)).status_code == 200
+    assert client.post(f"{url}/submit", headers=WRITE, json={"no_damage": True}).status_code == 409
+    submitted = client.post(f"{url}/submit", headers=WRITE, json={"no_damage": None}).json()
+    assert submitted["has_damage"] is True and len(submitted["photos"]) == 3
+
+    job = client.post("/worker/claim", headers=worker).json()
+    extended_headers = {**worker, "X-Scan-Lease": job["lease"]}
+    image = client.get(f"/worker/{job_id}/photos/defects/{second_id}", headers=extended_headers)
+    assert image.content == scan_photo("green")
+    result = {
+        "lease": job["lease"], "proposal": {"model": "test", "ocr": {"front": ""},
+            "description": "Unsourced copy"},
+    }
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json=result).status_code == 200
+    draft = client.get(url).json()["proposal"]
+    assert draft["title"] is None and draft["description"] is None
+    assert client.post(f"{url}/accept", headers=WRITE, json={"edition": {}, "location": "Полка А"}).status_code == 200
+    catalog_url = f"/catalog/items/{job_id}"
+    card = client.get(catalog_url).json()
+    assert card["edition"]["title"] is None and card["quantity"] is None and card["condition"] == "С повреждениями"
+
+    cleared = client.post(f"{url}/rerun", headers=WRITE).json()
+    assert cleared["proposal"] is None and cleared["status"] == "queued"
+    assert len(cleared["photos"]) == 3
+    assert client.get(catalog_url).json() == card
+    retry = client.post("/worker/claim", headers=worker).json()
+    assert retry["lease"] != job["lease"]
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json=result).status_code == 409
+
+    proposal = {"title": "Новое название", "description": "Текст из источника.", "ocr": {}, "model": "test",
+        "description_source": {"source": "Open Library", "url": "https://openlibrary.org/works/OL42W"}}
+    assert client.post(f"/worker/{job_id}/complete", headers=worker,
+                       json={"lease": retry["lease"], "proposal": proposal}).status_code == 200
+    response = client.post(f"{url}/accept", headers=WRITE, json={"edition": {
+        "title": proposal["title"], "description": proposal["description"],
+    }})
+    assert response.status_code == 200, response.text
+    updated = client.get(catalog_url).json()
+    assert updated["edition"]["description_source"]["url"] == proposal["description_source"]["url"]
+    assert updated["edition"]["title"] == "Новое название"
+    assert updated["location"] == card["location"]
+    assert updated["photo_ids"] == card["photo_ids"]
+    assert len(client.get("/catalog/items").json()) == 1
+
+
+def test_confirmed_no_damage_sets_new_and_keeps_price_evidence(api, monkeypatch):
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    assert login(client).status_code == 200
+    job_id = str(uuid4())
+    url = f"/scan/jobs/{job_id}"
+    assert client.put(url, headers=WRITE).status_code == 200
+    assert client.put(f"{url}/photos/front", headers=WRITE, content=scan_photo("red")).status_code == 200
+    assert client.post(f"{url}/submit", headers=WRITE, json={"no_damage": True}).json()["has_damage"] is False
+    worker = {"Authorization": f"Bearer {token}"}
+    lease = client.post("/worker/claim", headers=worker).json()["lease"]
+    price = {"status": "found", "checked_on": "2026-11-28", "offers": [
+        {"source": "Лабиринт", "url": "https://www.labirint.ru/books/42/", "price_rub": 800, "condition": "new"},
+        {"source": "Читай-город", "url": "https://www.chitai-gorod.ru/product/book-42", "price_rub": 600, "condition": "new"},
+    ]}
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json={
+        "lease": lease, "proposal": {"title": "Название", "model": "test", "ocr": {}, "price_research": price},
+    }).status_code == 200
+    assert client.post(f"{url}/accept", headers=WRITE, json={"edition": {"title": "Название"}}).status_code == 200
+    card = client.get(f"/catalog/items/{job_id}").json()
+    assert card["condition"] == "Новая"
+    assert card["price_research"]["median_rub"] == 700

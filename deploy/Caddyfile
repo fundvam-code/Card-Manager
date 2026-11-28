@@ -32,7 +32,7 @@ https://{$CARD_MANAGER_PUBLIC_HOST}:8443 {
 	}
 
 	request_body /worker/* {
-		max_size 131072
+		max_size 262144
 	}
 
 	@photo_upload {

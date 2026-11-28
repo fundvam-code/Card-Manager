@@ -73,7 +73,7 @@ async function run() {
     await page.getByRole('button', { name: 'Снять книгу' }).click();
     await page.getByRole('button', { name: 'Начать съёмку' }).click();
     assert.equal(await page.getByLabel('Название').count(), 0, 'photos are taken before book metadata');
-    for (const label of ['Лицевая обложка', 'Задняя обложка', 'Корешок']) {
+    for (const label of ['Передняя обложка', 'Задняя обложка', 'Торец']) {
       const [input] = await Promise.all([
         page.waitForEvent('filechooser'),
         page.getByRole('button', { name: `Снять: ${label}`, exact: true }).click(),
@@ -81,6 +81,15 @@ async function run() {
       await input.setFiles({ name: 'scan.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64') });
       await page.getByRole('img', { name: label, exact: true }).waitFor();
     }
+    const [damage] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole('button', { name: 'Из галереи: Повреждения' }).click(),
+    ]);
+    await damage.setFiles([
+      {name: 'damage-1.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64')},
+      {name: 'damage-2.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64')},
+    ]);
+    await page.getByRole('img', { name: 'Повреждения 2', exact: true }).waitFor();
     await page.getByRole('button', { name: 'Отправить на распознавание' }).click();
     await page.getByText(/Ожидаем обработчик на Mac/).waitFor();
 
@@ -89,6 +98,8 @@ async function run() {
     assert.equal(response.status(), 200);
     const job = await response.json();
     assert.equal(job.sides.length, 3);
+    assert.equal(job.photos.filter(shot => shot.side === 'defects').length, 2);
+    assert.equal(job.has_damage, true);
     const completed = await page.request.post(`/worker/${job.id}/complete`, {
       headers,
       data: { lease: job.lease, proposal: {
@@ -100,11 +111,17 @@ async function run() {
     await page.getByRole('heading', { name: 'Черновик карточки' }).waitFor();
     assert.equal(await page.getByLabel('Название').inputValue(), 'Карточка из OCR');
     assert.equal(await page.getByLabel('Автор').inputValue(), 'Тестовый автор');
-    await page.getByLabel('Состояние').fill('Хорошее');
+    assert.equal(await page.getByLabel('Состояние').inputValue(), 'С повреждениями');
     await page.getByLabel('Место хранения').fill('Полка А2');
     await page.getByRole('button', { name: 'Сохранить карточку' }).click();
     await page.getByRole('heading', { name: 'Карточка из OCR' }).waitFor();
-    console.log('Front, back and spine submitted before metadata; OCR/LLM draft accepted into the catalogue.');
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByRole('button', { name: 'Прогнать ИИ заново' }).click();
+    await page.getByText(/Ожидаем обработчик на Mac/).waitFor();
+    const queued = await (await page.request.get(`/scan/jobs/${job.id}`)).json();
+    assert.equal(queued.proposal, null);
+    assert.equal(queued.photos.length, 5);
+    console.log('Optional shots, multiple damage photos, automatic draft and clean rerun verified.');
 
   } finally {
     await browser.close();

@@ -1,31 +1,46 @@
 import {useEffect, useRef, useState} from 'react'
 import type {FormEvent} from 'react'
 import {api, message} from './api'
-import type {Account, Edition} from './api'
+import type {Account, Edition, PriceResearch} from './api'
+import {DescriptionAttribution, PriceEvidence} from './pricing'
 import {enqueuePhoto, pendingPhotos, removePhoto} from './queue'
 import type {PendingPhoto} from './queue'
 
 const SIDES = [
-  ['front', 'Лицевая обложка'], ['back', 'Задняя обложка'], ['spine', 'Корешок'],
-  ['fore_edge', 'Передний обрез'], ['head', 'Верхний обрез'], ['tail', 'Нижний обрез'],
-  ['title_page', 'Титульный лист'], ['imprint', 'Выходные данные'],
-  ['barcode', 'ISBN или штрихкод'], ['defects', 'Дефекты'],
+  ['front', 'Передняя обложка'], ['fore_edge', 'Торец'], ['back', 'Задняя обложка'],
+  ['imprint', 'Информационная страница'], ['title_page', 'Титульная страница'],
+  ['last_page', 'Последняя страница'], ['contents', 'Оглавление'],
 ] as const
-const LABELS = Object.fromEntries(SIDES) as Record<string, string>
-type Side = typeof SIDES[number][0]
-type Proposal = Omit<Edition, 'id' | 'title'> & {title: string | null; ocr: Record<string, string>; model: string}
+const DAMAGE = ['defects', 'Повреждения'] as const
+const LABELS = Object.fromEntries([
+  ...SIDES, DAMAGE, ['spine', 'Корешок'], ['head', 'Верхний обрез'],
+  ['tail', 'Нижний обрез'], ['barcode', 'ISBN или штрихкод'],
+]) as Record<string, string>
+type Side = typeof SIDES[number][0] | typeof DAMAGE[0]
+type Shot = {side: string; id: string}
+type Proposal = Omit<Edition, 'id' | 'title'> & {
+  title: string | null; ocr: Record<string, string>; model: string; price_research: PriceResearch | null
+}
 type Scan = {
   id: string
   status: 'draft' | 'queued' | 'running' | 'ready' | 'failed' | 'saved'
   proposal: Proposal | null
-  sides: Side[]
+  sides: string[]
+  photos: Shot[]
+  has_damage: boolean | null
+  stock: {condition: string | null; location: string | null; quantity: number | null} | null
   error: string | null
 }
+const PRIMARY_PHOTO = '00000000-0000-0000-0000-000000000000'
+const MAX_DAMAGE_PHOTOS = 12
 const acceptImages = 'image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif'
 const scanPath = (id: string) => `/scan/jobs/${id}`
+const shotPath = (jobId: string, side: string, id = PRIMARY_PHOTO) =>
+  `${scanPath(jobId)}/photos/${side}/${id}`
 
-export function ScanPanel({account, onClose, onSaved}: {
+export function ScanPanel({account, initialId, onClose, onSaved}: {
   account: Account
+  initialId: string | null
   onClose: () => void
   onSaved: (id: string) => Promise<void>
 }) {
@@ -36,6 +51,7 @@ export function ScanPanel({account, onClose, onSaved}: {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [photoVersion, setPhotoVersion] = useState(0)
+  const [noDamage, setNoDamage] = useState(false)
   const sideRef = useRef<Side>('front')
   const camera = useRef<HTMLInputElement>(null)
   const gallery = useRef<HTMLInputElement>(null)
@@ -54,6 +70,7 @@ export function ScanPanel({account, onClose, onSaved}: {
       updateJob(await api<Scan>(scanPath(newId.current), {method: 'PUT'}))
       newId.current = null
       setPending([])
+      setNoDamage(false)
     } catch (error) {
       setError(message(error))
     } finally {
@@ -65,13 +82,15 @@ export function ScanPanel({account, onClose, onSaved}: {
     let mounted = true
     api<Scan[]>('/scan/jobs').then(values => {
       if (!mounted) return
+      const selected = values.find(value => value.id === initialId) ?? values[0]
       setJobs(values)
-      setJob(values[0] ?? null)
+      setJob(selected ?? null)
+      setNoDamage(selected?.has_damage === false)
     }).catch(error => {
       if (mounted) setError(message(error))
     }).finally(() => { if (mounted) setLoading(false) })
     return () => {mounted = false}
-  }, [])
+  }, [initialId])
 
   useEffect(() => {
     const id = job?.id
@@ -101,7 +120,7 @@ export function ScanPanel({account, onClose, onSaved}: {
   }, [job?.id, job?.status])
 
   async function sendPhoto(photo: PendingPhoto) {
-    await api(`${scanPath(photo.itemId)}/photos/${photo.captureSide}`, {method: 'PUT', body: photo.file})
+    await api(shotPath(photo.itemId, photo.captureSide!, photo.capturePhotoId), {method: 'PUT', body: photo.file})
     await removePhoto(photo.id)
     setPending(old => old.filter(item => item.id !== photo.id))
     setPhotoVersion(old => old + 1)
@@ -109,15 +128,49 @@ export function ScanPanel({account, onClose, onSaved}: {
     updateJob(latest)
   }
 
-  async function attach(file: File | undefined, side: Side) {
-    if (!job || !file) return
-    const entry = {id: `${job.id}:${side}`, itemId: job.id, userId: account.id, captureSide: side, file}
+  async function attach(files: File[], side: Side) {
+    if (!job || !files.length) return
+    if (side === 'defects') {
+      const existing = new Set([
+        ...job.photos.filter(photo => photo.side === side).map(photo => photo.id),
+        ...pending.filter(photo => photo.captureSide === side).map(photo => photo.capturePhotoId ?? PRIMARY_PHOTO),
+      ])
+      if (existing.size + files.length > MAX_DAMAGE_PHOTOS) {
+        setError('Можно приложить до 12 снимков повреждений.')
+        return
+      }
+    }
+    setBusy(true)
+    setError('')
+    if (side === 'defects') setNoDamage(false)
+    try {
+      const entries = []
+      for (const file of side === 'defects' ? files : files.slice(0, 1)) {
+        const photoId = side === 'defects' ? crypto.randomUUID() : PRIMARY_PHOTO
+        const entry = {
+          id: side === 'defects' ? `${job.id}:${side}:${photoId}` : `${job.id}:${side}`,
+          itemId: job.id, userId: account.id,
+          captureSide: side, capturePhotoId: photoId, file,
+        }
+        await enqueuePhoto(entry)
+        entries.push(entry)
+        setPending(old => [...old.filter(item => item.id !== entry.id), entry])
+      }
+      for (const entry of entries) await sendPhoto(entry)
+    } catch (error) {
+      setError(message(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeShot(shot: Shot) {
+    if (!job) return
     setBusy(true)
     setError('')
     try {
-      await enqueuePhoto(entry)
-      setPending(old => [...old.filter(item => item.id !== entry.id), entry])
-      await sendPhoto(entry)
+      await api(shotPath(job.id, shot.side, shot.id), {method: 'DELETE'})
+      updateJob(await api<Scan>(scanPath(job.id)))
     } catch (error) {
       setError(message(error))
     } finally {
@@ -127,6 +180,7 @@ export function ScanPanel({account, onClose, onSaved}: {
 
   function choose(side: Side, useCamera: boolean) {
     sideRef.current = side
+    if (!useCamera && gallery.current) gallery.current.multiple = side === 'defects'
     ;(useCamera ? camera.current : gallery.current)?.click()
   }
 
@@ -135,7 +189,24 @@ export function ScanPanel({account, onClose, onSaved}: {
     setBusy(true)
     setError('')
     try {
-      updateJob(await api<Scan>(`${scanPath(job.id)}/submit`, {method: 'POST'}))
+      const decision = job.status === 'draft'
+        ? (noDamage ? true : job.sides.includes('defects') ? false : null)
+        : (job.has_damage === null ? null : !job.has_damage)
+      const body = JSON.stringify({no_damage: decision})
+      updateJob(await api<Scan>(`${scanPath(job.id)}/submit`, {method: 'POST', body}))
+    } catch (error) {
+      setError(message(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function rerun() {
+    if (!job || !window.confirm('Очистить распознанные поля черновика и снова обработать те же снимки?')) return
+    setBusy(true)
+    setError('')
+    try {
+      updateJob(await api<Scan>(`${scanPath(job.id)}/rerun`, {method: 'POST'}))
     } catch (error) {
       setError(message(error))
     } finally {
@@ -152,7 +223,9 @@ export function ScanPanel({account, onClose, onSaved}: {
     {loading ? <p role="status">Открываем съёмку…</p> : <>
       {jobs.length > 1 && <label>Текущая съёмка
         <select disabled={busy} value={job?.id} onChange={event => {
-          setJob(jobs.find(value => value.id === event.target.value) ?? null)
+          const selected = jobs.find(value => value.id === event.target.value)
+          setJob(selected ?? null)
+          setNoDamage(selected?.has_damage === false)
           setError('')
         }}>
           {jobs.map((value, index) => <option key={value.id} value={value.id}>
@@ -165,43 +238,53 @@ export function ScanPanel({account, onClose, onSaved}: {
           onClick={() => void start()}>{job ? 'Новая съёмка' : 'Начать съёмку'}</button>
       </div>
       {job?.status === 'draft' && <>
-        <p>Сними обложку, оборот, корешок и остальные стороны. Для точной карточки добавь титульный лист и выходные данные.</p>
-        <p role="status">Сохранено снимков · {job.sides.length}</p>
+        <p>Сними доступные ракурсы книги. Пропущенные снимки можно оставить пустыми.</p>
+        <p role="status">Сохранено снимков · {job.photos.length}</p>
         <input hidden ref={camera} type="file" accept="image/*" capture="environment"
-          onChange={event => {void attach(event.currentTarget.files?.[0], sideRef.current); event.currentTarget.value = ''}} />
+          onChange={event => {void attach(Array.from(event.currentTarget.files ?? []), sideRef.current); event.currentTarget.value = ''}} />
         <input hidden ref={gallery} type="file" accept={acceptImages}
-          onChange={event => {void attach(event.currentTarget.files?.[0], sideRef.current); event.currentTarget.value = ''}} />
+          onChange={event => {void attach(Array.from(event.currentTarget.files ?? []), sideRef.current); event.currentTarget.value = ''}} />
         <ul className="scan-shots">
-          {SIDES.map(([side, label]) => {
-            const waiting = pending.find(photo => photo.captureSide === side)
+          {[...SIDES, DAMAGE].map(([side, label]) => {
+            const waiting = pending.filter(photo => photo.captureSide === side)
+            const shots = job.photos.filter(photo => photo.side === side)
             return <li key={side}>
               <strong>{label}</strong>
-              {job.sides.includes(side) && <img src={`${scanPath(job.id)}/photos/${side}?v=${photoVersion}`} alt={label} />}
-              <div className="photo-buttons">
+              {side === 'defects' && <label className="inline-check">
+                <input type="checkbox" checked={noDamage} disabled={busy || shots.length > 0 || waiting.length > 0}
+                  onChange={event => setNoDamage(event.target.checked)} />
+                Повреждений нет · состояние «Новая»
+              </label>}
+              {shots.map((shot, index) => <div key={shot.id}>
+                <img src={`${shotPath(job.id, side, shot.id)}?v=${photoVersion}`}
+                  alt={side === 'defects' ? `${label} ${index + 1}` : label} />
+                {side === 'defects' && <button className="plain" disabled={busy}
+                  onClick={() => void removeShot(shot)}>Убрать снимок {index + 1}</button>}
+              </div>)}
+              {!(side === 'defects' && noDamage) && <div className="photo-buttons">
                 <button className="secondary compact" disabled={busy} onClick={() => choose(side, true)} aria-label={`Снять: ${label}`}>Снять</button>
                 <button className="secondary compact" disabled={busy} onClick={() => choose(side, false)} aria-label={`Из галереи: ${label}`}>Галерея</button>
-              </div>
-              {waiting && <div>
-                <small>Ожидает отправки</small>
+              </div>}
+              {waiting.map(photo => <div key={photo.id}>
+                <small>{photo.file.name} · ожидает отправки</small>
                 <button className="plain" disabled={busy} onClick={async () => {
                   setBusy(true)
                   setError('')
-                  try {await sendPhoto(waiting)} catch (error) {setError(message(error))}
+                  try {await sendPhoto(photo)} catch (error) {setError(message(error))}
                   finally {setBusy(false)}
                 }}>Повторить</button>
                 <button className="plain" disabled={busy} onClick={async () => {
                   try {
-                    await removePhoto(waiting.id)
-                    setPending(old => old.filter(photo => photo.id !== waiting.id))
+                    await removePhoto(photo.id)
+                    setPending(old => old.filter(item => item.id !== photo.id))
                   } catch (error) {setError(message(error))}
                 }}>Убрать из очереди</button>
-              </div>}
+              </div>)}
             </li>
           })}
         </ul>
-        <button disabled={busy || !job.sides.length || pending.length > 0} onClick={() => void submit()}>
-          Отправить на распознавание
-        </button>
+        <button disabled={busy || !job.photos.length || pending.length > 0}
+          onClick={() => void submit()}>Отправить на распознавание</button>
       </>}
       {job?.status === 'queued' && <p className="notice" role="status">Снимки сохранены. Ожидаем обработчик на Mac.</p>}
       {job?.status === 'running' && <p className="notice" role="status">Mac распознаёт снимки и собирает карточку.</p>}
@@ -209,8 +292,10 @@ export function ScanPanel({account, onClose, onSaved}: {
         <p>{job.error}</p>
         <button className="secondary" disabled={busy} onClick={() => void submit()}>Повторить распознавание</button>
       </div>}
-      {job?.status === 'ready' && job.proposal && <Review key={job.id}
-        job={job} proposal={job.proposal} onSaved={onSaved} onBusy={setBusy} />}
+      {job?.status === 'ready' && job.proposal && <>
+        <button className="secondary compact" disabled={busy} onClick={() => void rerun()}>Прогнать ИИ заново</button>
+        <Review key={job.id} job={job} proposal={job.proposal} onSaved={onSaved} onBusy={setBusy} />
+      </>}
     </>}
   </section>
 }
@@ -233,10 +318,10 @@ function Review({job, proposal, onSaved, onBusy}: {
     try {
       const result = await api<{id: string}>(`${scanPath(job.id)}/accept`, {method: 'POST', body: JSON.stringify({
         edition: {
-          title: clean('title'), author: text('author'), isbn: text('isbn'), publisher: text('publisher'),
-          year: number('year'), pages: number('pages'), binding: text('binding'),
+          title: text('title'), author: text('author'), isbn: text('isbn'), publisher: text('publisher'),
+          year: number('year'), pages: number('pages'), binding: text('binding'), description: text('description'),
         },
-        condition: clean('condition'), location: clean('location'), quantity: Number(clean('quantity')),
+        condition: text('condition'), location: text('location'), quantity: number('quantity'),
       })})
       await onSaved(result.id)
     } catch (error) {
@@ -249,27 +334,32 @@ function Review({job, proposal, onSaved, onBusy}: {
 
   return <>
     <h2>Черновик карточки</h2>
-    <p>Проверь распознанные поля по снимкам и укажи, где хранится книга.</p>
+    <p>Проверь распознанные поля по снимкам. Неизвестные сведения можно оставить пустыми.</p>
     <div className="photo-grid">
-      {job.sides.map(side => <img key={side} src={`${scanPath(job.id)}/photos/${side}`} alt={LABELS[side]} />)}
+      {job.photos.map(shot => <img key={`${shot.side}:${shot.id}`}
+        src={shotPath(job.id, shot.side, shot.id)} alt={LABELS[shot.side]} />)}
     </div>
     <form onSubmit={save}>
       <div className="fields">
-        <label>Название<input name="title" defaultValue={proposal.title ?? ''} maxLength={240} required /></label>
+        <label>Название<input name="title" defaultValue={proposal.title ?? ''} maxLength={240} /></label>
         <label>Автор<input name="author" defaultValue={proposal.author ?? ''} maxLength={180} /></label>
         <label>ISBN<input name="isbn" defaultValue={proposal.isbn ?? ''} maxLength={32} /></label>
         <label>Издательство<input name="publisher" defaultValue={proposal.publisher ?? ''} maxLength={180} /></label>
         <label>Год<input name="year" type="number" defaultValue={proposal.year ?? ''} min={1} max={2100} /></label>
         <label>Переплёт<input name="binding" defaultValue={proposal.binding ?? ''} maxLength={80} /></label>
         <label>Страниц<input name="pages" type="number" defaultValue={proposal.pages ?? ''} min={1} max={100000} /></label>
-        <label>Состояние<input name="condition" maxLength={240} required /></label>
-        <label>Место хранения<input name="location" maxLength={160} required /></label>
-        <label>Остаток, шт.<input name="quantity" type="number" defaultValue={1} min={0} max={1000000} required /></label>
+        <label>Состояние<input name="condition" maxLength={240}
+          defaultValue={job.stock?.condition ?? (job.has_damage === false ? 'Новая' : job.has_damage ? 'С повреждениями' : '')} /></label>
+        <label>Место хранения<input name="location" maxLength={160} defaultValue={job.stock?.location ?? ''} /></label>
+        <label>Остаток, шт.<input name="quantity" type="number" defaultValue={job.stock?.quantity ?? ''} min={0} max={1000000} /></label>
       </div>
+      <label>Краткое описание<textarea name="description" maxLength={700} rows={4} defaultValue={proposal.description ?? ''} /></label>
+      <DescriptionAttribution source={proposal.description_source} />
+      <PriceEvidence prices={proposal.price_research} />
       {Object.values(proposal.ocr).some(Boolean) && <details>
         <summary>Текст, прочитанный со снимков</summary>
         {Object.entries(proposal.ocr).map(([side, text]) => text && <section key={side}>
-          <strong>{LABELS[side]}</strong><p className="recognized-text">{text}</p>
+          <strong>{LABELS[side.split(':', 1)[0]]}</strong><p className="recognized-text">{text}</p>
         </section>)}
       </details>}
       {error && <p className="error" role="alert">{error}</p>}
