@@ -6,12 +6,14 @@ import type {Account, Edition, Stock} from './api'
 import {enqueuePhoto, pendingPhotos, removePhoto} from './queue'
 import type {PendingPhoto} from './queue'
 import {ScanPanel} from './scan'
+import {AIChat} from './ai-chat'
 import {DescriptionAttribution, PriceEvidence} from './pricing'
 import './style.css'
 
 const PAGE_SIZE = 24
 
 function App() {
+  const chatPage = window.location.pathname === '/ai-chat'
   const [account, setAccount] = useState<Account | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -56,13 +58,19 @@ function App() {
     <header className="top">
       <div className="top-inner">
         <span className="brand">Card Manager</span>
-        {account && <button className="secondary compact" onClick={logout}>Выйти</button>}
+        {account && <>
+          <nav className="top-nav" aria-label="Разделы Card Manager">
+            <a href="/" aria-current={!chatPage ? 'page' : undefined}>Каталог</a>
+            <a href="/ai-chat" aria-current={chatPage ? 'page' : undefined}>Чат с ИИ</a>
+          </nav>
+          <button className="secondary compact" onClick={logout}>Выйти</button>
+        </>}
       </div>
     </header>
     <main>
       {error && <p className="error" role="alert">{error}</p>}
       {loading ? <p role="status">Проверяем вход…</p> : account ?
-        <Catalog key={account.id} account={account} /> :
+        (chatPage ? <AIChat key={account.id} account={account} /> : <Catalog key={account.id} account={account} />) :
         <section className="panel login">
           <h1>Вход</h1>
           <form onSubmit={login}>
@@ -114,7 +122,7 @@ function Catalog({account}: {account: Account}) {
   }, [query, page, revision])
 
   useEffect(() => {
-    pendingPhotos(account.id).then(photos => setPending(photos.filter(photo => !photo.captureSide))).catch(error => setNotice(message(error)))
+    pendingPhotos(account.id).then(photos => setPending(photos.filter(photo => !photo.captureSide && !photo.chatPhoto))).catch(error => setNotice(message(error)))
   }, [account.id])
 
   async function refreshItem(id: string) {

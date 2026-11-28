@@ -61,6 +61,24 @@ photos = Table(
     UniqueConstraint("item_id", "digest", name="unique_photo_per_item"),
 )
 
+ai_chats = Table(
+    "ai_chats",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("created_by", ForeignKey("users.id"), nullable=False, index=True),
+    Column("created_at", BigInteger, nullable=False),
+)
+
+ai_chat_photos = Table(
+    "ai_chat_photos",
+    metadata,
+    Column("chat_id", ForeignKey("ai_chats.id", ondelete="CASCADE"), primary_key=True),
+    Column("id", String(36), primary_key=True),
+    Column("digest", String(64), nullable=False),
+    Column("media_type", String(24), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+)
+
 scan_jobs = Table(
     "scan_jobs",
     metadata,
@@ -74,6 +92,9 @@ scan_jobs = Table(
     Column("proposal", JSON),
     Column("has_damage", Boolean),
     Column("rerun_version", Integer),
+    Column("chat_id", ForeignKey("ai_chats.id"), index=True),
+    Column("chat_prompt", String(2000)),
+    Column("chat_prices", String(8)),
     Column("error", String(300)),
     CheckConstraint(
         "status IN ('draft', 'queued', 'running', 'ready', 'failed', 'saved')",

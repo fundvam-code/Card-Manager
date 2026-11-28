@@ -82,3 +82,51 @@ def test_open_library_fallback_is_bound_to_the_recognized_book(monkeypatch):
     assert len(calls) == 2
     assert descriptions.library_description(library, {"isbn": "9780306406157", "title": "Другая книга"}) is None
     assert len(calls) == 3
+
+
+def test_ai_chat_passes_actual_photos_and_grounded_price_sources_to_model(monkeypatch):
+    import json
+    from worker import ai_chat
+
+    market = []
+
+    def search(_request, key, folder, book, used):
+        assert (key, folder) == ("search-key", "folder")
+        assert book["isbn"] == "9780306406157"
+        market.append(used)
+        return ({"status": "not_found"} if used else {"status": "found", "offers": [{
+            "source": "Тестовый магазин", "url": "https://books.example/one", "price_rub": 800, "condition": "new",
+        }]}), None
+
+    def identify(prompt, texts, images, previous_book):
+        assert prompt == "Какая цена и о чём книга?" and previous_book == {"title": "Книга о горах"}
+        assert texts == ["Книга о горах", "ISBN 978-0-306-40615-7"] and len(images) == 2
+        return {"title": "Книга о горах", "isbn": "978-0-306-40615-7"}
+
+    def generate(messages, schema):
+        assert "consulted" in schema["required"]
+        assert messages[1:3] == [{"role": "user", "content": "Как называется книга?"},
+                                 {"role": "assistant", "content": "Книга о горах."}]
+        assert messages[-1]["role"] == "user" and messages[-1]["images"] == ["image-data-a", "image-data-b"]
+        context = json.loads(messages[-1]["content"])
+        assert "маршруты" in context["sources"][0]["excerpt"]
+        assert context["prices"] == [
+            {"condition": "new", "status": "found", "offers": [{"source": 2, "price_rub": 800}]},
+            {"condition": "used", "status": "not_found", "offers": []},
+        ]
+        return {"answer": "Описание о маршрутах [1]. Цена 800 ₽ [2].", "explanation": "По двум источникам.",
+                "observations": ["ISBN на снимке", ""], "consulted": [2, 1, 7, 2]}
+
+    monkeypatch.setattr(ai_chat, "search_listings", search)
+    result = ai_chat.make_chat_reply({
+        "prompt": "Какая цена и о чём книга?", "prices": "both", "previous_book": {"title": "Книга о горах"},
+        "history": [{"question": "Как называется книга?", "answer": "Книга о горах."}],
+    }, ["image-data-a", "image-data-b"], ["Книга о горах", "ISBN 978-0-306-40615-7"], model="test-qwen",
+        infer_book=identify, generate=generate, catalogue_reference=lambda _: {
+            "text": "Книга описывает маршруты для путешественников.", "use_as_is": True,
+            "source": {"source": "Открытый каталог", "url": "https://books.example/record"},
+        }, json_request=None, search_key="search-key", search_folder="folder")
+    assert market == [False, True]
+    assert result["visual"] and len(result["ocr"]) == 2
+    assert result["consulted"] == [1, 2] and result["observations"] == ["ISBN на снимке"]
+    assert [source["url"] for source in result["sources"]] == ["https://books.example/record", "https://books.example/one"]

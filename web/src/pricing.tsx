@@ -11,14 +11,21 @@ const messages = {
   identity_changed: 'Данные издания или состояние изменились. Ранее найденные цены требуют новой проверки.',
 } as const
 
-export function PriceEvidence({prices}: {prices: PriceResearch | null}) {
+export function PriceEvidence({prices, heading = 'Цены предложений', showRange = false}: {
+  prices: PriceResearch | null; heading?: string; showRange?: boolean;
+}) {
   if (!prices) return null
-  return <section className="price-evidence" aria-label="Найденные цены">
-    <h3>Цены предложений</h3>
+  const amounts = prices.offers.map(offer => offer.price_rub)
+  const Heading = showRange ? 'h4' : 'h3'
+  return <section className="price-evidence" aria-label={showRange ? heading : 'Найденные цены'}>
+    <Heading>{heading}</Heading>
     {prices.status === 'found' ? <>
       {prices.median_rub !== null && <p><strong>
         {prices.offers.length > 1 ? 'Медиана' : 'Найденная цена'} · {formatRub.format(prices.median_rub)}
       </strong></p>}
+      {showRange && amounts.length > 1 && <p>
+        {`Предложений: ${amounts.length} · ${formatRub.format(Math.min(...amounts))} — ${formatRub.format(Math.max(...amounts))}`}
+      </p>}
       <ul>{prices.offers.map(offer => <li key={offer.url}>
         <a href={offer.url} target="_blank" rel="noreferrer">{offer.source}</a>
         {' · ' + formatRub.format(offer.price_rub) + ' · ' + (offer.condition === 'new' ? 'новая' : 'букинистика')}

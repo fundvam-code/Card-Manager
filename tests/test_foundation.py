@@ -359,3 +359,82 @@ def test_confirmed_no_damage_sets_new_and_keeps_price_evidence(api, monkeypatch)
     card = client.get(f"/catalog/items/{job_id}").json()
     assert card["condition"] == "Новая"
     assert card["price_research"]["median_rub"] == 700
+
+
+def test_ai_chat_keeps_photos_and_questions_private_and_replays_queue_safely(api, monkeypatch):
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    worker = {"Authorization": f"Bearer {token}"}
+    chat_id, question_id = str(uuid4()), str(uuid4())
+    chat_url = f"/api/ai-chats/{chat_id}"
+    first_url = f"{chat_url}/questions/{question_id}"
+    next_url = f"{chat_url}/questions/{uuid4()}"
+    question = {"prompt": "Что за издание и какие цены?", "prices": "both"}
+    assert client.get("/api/ai-chats").status_code == 401
+    assert login(client).status_code == 200
+    empty = {"id": chat_id, "photos": [], "turns": []}
+    assert client.put(chat_url, headers=WRITE).json() == empty
+    assert client.put(chat_url, headers=WRITE).json() == empty
+    first_photo, second_photo = str(uuid4()), str(uuid4())
+    front, back = scan_photo("red"), scan_photo("blue")
+    front_url, back_url = (f"{chat_url}/photos/{shot}" for shot in (first_photo, second_photo))
+    assert client.put(front_url, headers=WRITE, content=front).status_code == 200
+    assert client.put(front_url, headers=WRITE, content=front).status_code == 200
+    assert client.put(front_url, headers=WRITE, content=back).status_code == 409
+    assert client.put(back_url, headers=WRITE, content=back).status_code == 200
+    assert client.get(front_url).headers["cache-control"] == "private, no-store"
+
+    pending = client.put(first_url, headers=WRITE, json=question).json()
+    assert pending["photos"] == [first_photo, second_photo]
+    assert pending["turns"] == [{"id": question_id, "prompt": question["prompt"],
+                                 "status": "queued", "reply": None, "error": None}]
+    assert client.put(first_url, headers=WRITE, json=question).json() == pending
+    assert client.put(first_url, headers=WRITE, json={**question, "prices": "used"}).status_code == 409
+    assert client.put(next_url, headers=WRITE, json=question).status_code == 409
+    assert client.get("/scan/jobs").json() == []
+    assert client.get(f"/scan/jobs/{question_id}").status_code == 404
+    assert client.post("/worker/claim", headers=worker).json() is None
+
+    assert client.delete(front_url, headers=WRITE).status_code == 200
+    claim = client.post("/worker/claim?include_chat=true", headers=worker).json()
+    assert claim["id"] == question_id
+    assert claim["chat"] == {**question, "history": [], "previous_book": None}
+    assert claim["photos"] == [{"side": "lab", "id": first_photo}, {"side": "lab", "id": second_photo}]
+    leased = {**worker, "X-Scan-Lease": claim["lease"]}
+    leased_photo = f"/worker/{question_id}/photos/lab/{first_photo}"
+    assert client.get(leased_photo, headers=leased).content == front
+    assert client.get(f"{leased_photo}?thumbnail=true", headers=leased).headers["content-type"] == "image/jpeg"
+    complete = f"/worker/{question_id}/complete"
+    assert client.post(complete, headers=worker, json={
+        "lease": claim["lease"], "proposal": {"model": "test-qwen"},
+    }).status_code == 422
+    offer = {"source": "Тестовый магазин", "url": "https://books.example/one", "condition": "new", "price_rub": 800}
+    answer = {"answer": "Книга о горах [1].", "explanation": "Заголовок совпал с предложением.",
+              "book": {"title": "Книга о горах"}, "ocr": ["Книга о горах", "Сведения об издании"],
+              "visual": True, "model": "test-qwen", "observations": ["Заголовок на обложке"],
+              "sources": [{"source": offer["source"], "url": offer["url"]}], "consulted": [1, 4, 1],
+              "prices": [{"condition": "new", "status": "found", "offers": [
+                  offer, {**offer, "price_rub": 1200, "url": "https://books.example/two"},
+              ]}, {"condition": "used", "status": "not_found"}]}
+    assert client.post(complete, headers=worker, json={"lease": claim["lease"], "chat_reply": answer}).json() == {"status": "ready"}
+    saved = client.get(chat_url).json()
+    assert saved["photos"] == [second_photo]
+    reply = saved["turns"][0]["reply"]
+    assert reply["answer"] == answer["answer"] and reply["ocr"] == answer["ocr"]
+    assert reply["consulted"] == [1] and reply["prices"][0]["median_rub"] == 1000
+    assert client.get("/api/ai-chats").json() == [{"id": chat_id, "label": question["prompt"]}]
+    assert client.get("/catalog/items").json() == []
+    assert login(client, "senior").status_code == 200
+    assert client.get("/api/ai-chats").json() == []
+    assert client.get(chat_url).status_code == 404
+    assert client.get(back_url).status_code == 404
+    assert client.put(next_url, headers=WRITE, json=question).status_code == 404
+    assert login(client).status_code == 200
+    followup = {"prompt": "А есть независимое описание?", "prices": "none"}
+    assert client.put(next_url, headers=WRITE, json=followup).status_code == 200
+    second_claim = client.post("/worker/claim?include_chat=true", headers=worker).json()
+    assert second_claim["photos"] == [{"side": "lab", "id": second_photo}]
+    assert second_claim["chat"] == {**followup, "previous_book": reply["book"], "history": [
+        {"question": question["prompt"], "answer": answer["answer"]},
+    ]}

@@ -31,13 +31,17 @@ https://{$CARD_MANAGER_PUBLIC_HOST}:8443 {
 		max_size 4096
 	}
 
+	request_body /api/ai-chats/*/questions/* {
+		max_size 32768
+	}
+
 	request_body /worker/* {
 		max_size 262144
 	}
 
 	@photo_upload {
 		method PUT
-		path /catalog/items/*/photos/* /scan/jobs/*/photos/*
+		path /catalog/items/*/photos/* /scan/jobs/*/photos/* /api/ai-chats/*/photos/*
 	}
 	request_body @photo_upload {
 		max_size 12582912

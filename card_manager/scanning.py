@@ -12,6 +12,7 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 
+from card_manager.ai_chat import ChatReply, worker_chat_context
 from card_manager.catalog import EditionFields, StockFields, private_response, require_write_header
 from card_manager.descriptions import DescriptionSource, changed_edition
 from card_manager.models import editions, photos, scan_jobs, scan_photos, stock_items
@@ -51,11 +52,12 @@ class Proposal(RecognizedFields):
 class WorkerResult(BaseModel):
     lease: UUID
     proposal: Proposal | None = None
+    chat_reply: ChatReply | None = None
     error: Annotated[str, StringConstraints(min_length=1, max_length=300)] | None = None
 
     @model_validator(mode="after")
     def one_outcome(self):
-        if (self.proposal is None) == (self.error is None):
+        if sum(value is not None for value in (self.proposal, self.chat_reply, self.error)) != 1:
             raise ValueError("Ожидается результат или ошибка")
         return self
 
@@ -69,7 +71,9 @@ class AcceptScan(StockFields):
 
 
 def _owner_job(connection, job_id: str, account_id: int, lock: bool = False):
-    query = select(scan_jobs).where(scan_jobs.c.id == job_id, scan_jobs.c.created_by == account_id)
+    query = select(scan_jobs).where(
+        scan_jobs.c.id == job_id, scan_jobs.c.created_by == account_id, scan_jobs.c.chat_id.is_(None),
+    )
     if lock:
         query = query.with_for_update()
     row = connection.execute(query).mappings().one_or_none()
@@ -167,7 +171,7 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
     @scanner.get("")
     def scans(request: Request, account=Depends(current_account)):
         query = select(scan_jobs).where(
-            scan_jobs.c.created_by == account.id, scan_jobs.c.status != "saved",
+            scan_jobs.c.created_by == account.id, scan_jobs.c.status != "saved", scan_jobs.c.chat_id.is_(None),
         ).order_by(scan_jobs.c.created_at.desc()).limit(30)
         with request.app.state.engine.connect() as connection:
             return [_scan_data(connection, job) for job in connection.execute(query).mappings().all()]
@@ -351,18 +355,20 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
         return {"id": key}
 
     @worker.post("/claim")
-    def claim(request: Request):
+    def claim(request: Request, include_chat: bool = False):
         now = int(time.time())
         expired = and_(scan_jobs.c.status == "running", scan_jobs.c.expires_at <= now)
         with request.app.state.engine.begin() as connection:
             connection.execute(update(scan_jobs).where(expired, scan_jobs.c.attempts >= MAX_ATTEMPTS).values(
                 status="failed", error="Mac не завершил обработку. Можно повторить распознавание.",
             ))
-            job = connection.execute(
-                select(scan_jobs)
-                .where(or_(scan_jobs.c.status == "queued", expired), scan_jobs.c.attempts < MAX_ATTEMPTS)
-                .order_by(scan_jobs.c.created_at).limit(1).with_for_update(skip_locked=True)
-            ).mappings().first()
+            query = select(scan_jobs).where(
+                or_(scan_jobs.c.status == "queued", expired), scan_jobs.c.attempts < MAX_ATTEMPTS,
+            )
+            if not include_chat:
+                query = query.where(scan_jobs.c.chat_id.is_(None))
+            job = connection.execute(query.order_by(scan_jobs.c.created_at).limit(1)
+                                     .with_for_update(skip_locked=True)).mappings().first()
             if job is None:
                 return None
             lease = str(uuid4())
@@ -370,10 +376,13 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
                 status="running", attempts=job["attempts"] + 1, lease=lease, expires_at=now + LEASE_SECONDS,
             ))
             shots = _shot_list(connection, job["id"])
-            return {
+            result = {
                 "id": job["id"], "lease": lease, "has_damage": job["has_damage"], "photos": shots,
                 "sides": [shot["side"] for shot in shots if shot["id"] == PRIMARY_PHOTO],
             }
+            if job["chat_id"] is not None:
+                result["chat"] = worker_chat_context(connection, job)
+            return result
 
     @worker.post("/{job_id}/heartbeat")
     def heartbeat(job_id: UUID, request: Request, x_scan_lease: Annotated[UUID, Header()]):
@@ -387,8 +396,8 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
     @worker.get("/{job_id}/photos/{side}")
     @worker.get("/{job_id}/photos/{side}/{photo_id}")
     def worker_photo(
-        job_id: UUID, side: Side, request: Request, x_scan_lease: Annotated[UUID, Header()],
-        photo_id: UUID | None = None,
+        job_id: UUID, side: Side | Literal["lab"], request: Request, x_scan_lease: Annotated[UUID, Header()],
+        photo_id: UUID | None = None, thumbnail: bool = False,
     ):
         key = str(job_id)
         with request.app.state.engine.connect() as connection:
@@ -398,7 +407,7 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
             )).mappings().one_or_none()
         if photo is None:
             raise HTTPException(404, "Фото не найдено")
-        return photo_response(storage, photo["digest"], photo["media_type"])
+        return photo_response(storage, photo["digest"], photo["media_type"], thumbnail=thumbnail)
 
     @worker.post("/{job_id}/description-reference")
     def description_reference(
@@ -443,6 +452,14 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
             if job["status"] in ("ready", "failed", "saved"):
                 return {"status": job["status"]}
             _active_lease(job)
+            is_chat = job["chat_id"] is not None
+            if (is_chat and supplied.proposal) or (not is_chat and supplied.chat_reply):
+                raise HTTPException(422, "Формат результата не соответствует заданию")
+            if supplied.chat_reply:
+                connection.execute(update(scan_jobs).where(scan_jobs.c.id == key).values(
+                    status="ready", proposal=supplied.chat_reply.result(), error=None, expires_at=None,
+                ))
+                return {"status": "ready"}
             proposal = supplied.proposal.model_dump(mode="json") if supplied.proposal else None
             if proposal and not proposal["description_source"]:
                 proposal["description"] = None

@@ -1,5 +1,6 @@
 """Run Apple Vision OCR and the local Ollama or llama.cpp model on the Mac."""
 
+import base64
 import json
 import os
 import subprocess
@@ -13,9 +14,11 @@ from urllib.request import Request, urlopen
 
 if __package__:
     from .pricing import search_listings
+    from .ai_chat import make_chat_reply, ocr_excerpt
     from .descriptions import excerpt_options, library_description, select_excerpt
 else:
     from pricing import search_listings
+    from ai_chat import make_chat_reply, ocr_excerpt
     from descriptions import excerpt_options, library_description, select_excerpt
 
 
@@ -100,7 +103,10 @@ def extract_fields(model_url, model, evidence, backend="llama.cpp"):
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": json.dumps(excerpts, ensure_ascii=False)},
     ]
-    decoded = local_json(model_url, model, backend, messages, SCHEMA)
+    return clean_book(local_json(model_url, model, backend, messages, SCHEMA))
+
+
+def clean_book(decoded):
     cleaned = {
         name: decoded[name].strip()[:length] or None if isinstance(decoded.get(name), str) else None
         for name, length in FIELD_LENGTHS.items()
@@ -111,18 +117,18 @@ def extract_fields(model_url, model, evidence, backend="llama.cpp"):
     return cleaned
 
 
-def local_json(model_url, model, backend, messages, schema):
+def local_json(model_url, model, backend, messages, schema, max_tokens=500):
     if backend == "ollama":
         result = json_request(model_url + "/api/chat", body={
             "model": model, "messages": messages, "format": schema, "stream": False,
-            "think": False, "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 500},
+            "think": False, "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": max_tokens},
         }, timeout=720)
         decoded = json.loads(result["message"]["content"])
     else:
         result = json_request(model_url + "/v1/chat/completions", body={
             "model": model, "messages": messages,
             "response_format": {"type": "json_schema", "json_schema": {"name": "book", "strict": True, "schema": schema}},
-            "temperature": 0.1, "max_tokens": 500,
+            "temperature": 0.1, "max_tokens": max_tokens,
         }, timeout=720)
         decoded = json.loads(result["choices"][0]["message"]["content"])
     return decoded
@@ -161,6 +167,37 @@ class Worker:
         self.search_key = search_key
         self.search_folder = search_folder
 
+    def catalogue_reference(self, endpoint, headers, fields):
+        try:
+            return json_request(endpoint + "/description-reference", body=fields, headers=headers)
+        except (URLError, OSError, ValueError):
+            return None
+
+    def identify_chat_book(self, prompt, texts, images, previous_book):
+        messages = [
+            {"role": "system", "content": PROMPT + " В чате также используй явно указанные в вопросе "
+             "название, автора или ISBN. Используй прежнюю книгу только если пользователь явно продолжает "
+             "обсуждение той же книги и текущие снимки не противоречат этому. Если обсуждается несколько книг "
+             "или определить одну книгу нельзя, верни пустые поля."},
+            {"role": "user", "content": json.dumps({
+                "question": prompt, "ocr": [ocr_excerpt(text) for text in texts], "previous_book": previous_book,
+            }, ensure_ascii=False)},
+        ]
+        if images and not any(text.strip() for text in texts):
+            messages[-1]["images"] = images[:1]
+        return clean_book(local_json(self.model_url, self.model, self.backend, messages, SCHEMA))
+
+    def reply_to_chat(self, job, endpoint, headers, texts, visual):
+        return make_chat_reply(
+            job["chat"], visual, texts, model=self.model,
+            infer_book=self.identify_chat_book,
+            generate=lambda messages, schema: local_json(
+                self.model_url, self.model, self.backend, messages, schema, max_tokens=900,
+            ),
+            catalogue_reference=lambda fields: self.catalogue_reference(endpoint, headers, fields),
+            json_request=json_request, search_key=self.search_key, search_folder=self.search_folder,
+        )
+
     def process(self, job):
         endpoint = f"{self.server}/worker/{job['id']}"
         headers = {**self.headers, "X-Scan-Lease": job["lease"]}
@@ -181,6 +218,9 @@ class Worker:
         outcome = {"lease": job["lease"]}
         try:
             evidence = {}
+            texts = []
+            visual = []
+            chat = job.get("chat")
             with tempfile.TemporaryDirectory(prefix="card-manager-scan-") as folder:
                 shots = job.get("photos") or [{"side": side, "id": None} for side in job["sides"]]
                 text_budget = 36000
@@ -204,22 +244,32 @@ class Worker:
                         text = text[:limit // 2] + "\n…\n" + text[-(limit // 2):]
                     evidence[key] = text
                     text_budget -= len(text)
-            fields = extract_fields(self.model_url, self.model, evidence, backend=self.backend)
-            try:
-                reference = json_request(endpoint + "/description-reference", body=fields, headers=headers)
-            except (URLError, OSError, ValueError):
-                reference = None
-            prices, listing = search_listings(
-                json_request, self.search_key, self.search_folder, fields, job.get("has_damage"),
-            )
-            reference = reference or listing or library_description(json_request, fields)
-            description = source_description(self.model_url, self.model, self.backend, reference)
-            outcome["proposal"] = {
-                **fields, **description, "ocr": evidence, "model": self.model, "price_research": prices,
-            }
-        except (subprocess.SubprocessError, URLError, OSError, ValueError, KeyError, TypeError) as exc:
-            print(f"Scan {job['id']} failed ({type(exc).__name__}).", flush=True)
-            outcome["error"] = "Mac не смог завершить OCR или собрать черновик. Проверьте журнал и повторите."
+                    if chat:
+                        texts.append(text)
+                        if self.backend == "ollama":
+                            thumb = Request(path + "?thumbnail=true", headers=headers)
+                            with urlopen(thumb, timeout=30) as thumb_response:
+                                data = thumb_response.read(1024 * 1024 + 1)
+                            if len(data) > 1024 * 1024:
+                                raise ValueError("Photo preview too large")
+                            visual.append(base64.b64encode(data).decode("ascii"))
+            if chat:
+                outcome["chat_reply"] = self.reply_to_chat(job, endpoint, headers, texts, visual)
+            else:
+                fields = extract_fields(self.model_url, self.model, evidence, backend=self.backend)
+                reference = self.catalogue_reference(endpoint, headers, fields)
+                prices, listing = search_listings(
+                    json_request, self.search_key, self.search_folder, fields, job.get("has_damage"),
+                )
+                reference = reference or listing or library_description(json_request, fields)
+                description = source_description(self.model_url, self.model, self.backend, reference)
+                outcome["proposal"] = {
+                    **fields, **description, "ocr": evidence, "model": self.model, "price_research": prices,
+                }
+        except (subprocess.SubprocessError, URLError, OSError, ValueError,
+                KeyError, TypeError, IndexError, AttributeError) as exc:
+            print(f"Job {job['id']} failed ({type(exc).__name__}).", flush=True)
+            outcome["error"] = "Mac не смог обработать запрос. Проверьте журнал и повторите."
         try:
             for attempt in range(3):
                 try:
@@ -241,7 +291,7 @@ class Worker:
         while True:
             try:
                 if model_ready(self.model_url, self.backend, self.model):
-                    job = json_request(self.server + "/worker/claim", body={}, headers=self.headers)
+                    job = json_request(self.server + "/worker/claim?include_chat=true", body={}, headers=self.headers)
                     if job:
                         print(f"Processing {job['id']}", flush=True)
                         self.process(job)

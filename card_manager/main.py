@@ -13,10 +13,11 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from card_manager.ai_chat import create_ai_chat_router
 from card_manager.catalog import create_catalog_router
 from card_manager.db import database_engine
 from card_manager.login_guard import LoginGuard
-from card_manager.models import editions, photos, scan_jobs, scan_photos, sessions, stock_items, users
+from card_manager.models import ai_chat_photos, ai_chats, editions, photos, scan_jobs, scan_photos, sessions, stock_items, users
 from card_manager.scanning import create_scan_router
 from card_manager.security import normalize_username, token_hash, verify_password
 
@@ -98,7 +99,9 @@ def create_app(
                 required_columns = (
                     (users.c.id,), (sessions.c.token_hash,), (editions.c.description_source,),
                     (stock_items.c.price_research,), (photos.c.id,),
-                    (scan_jobs.c.has_damage, scan_jobs.c.rerun_version), (scan_photos.c.photo_id,),
+                    (scan_jobs.c.has_damage, scan_jobs.c.rerun_version),
+                    (scan_jobs.c.chat_id, scan_jobs.c.chat_prompt, scan_jobs.c.chat_prices),
+                    (scan_photos.c.photo_id,), (ai_chats.c.id,), (ai_chat_photos.c.chat_id,),
                 )
                 for columns in required_columns:
                     connection.execute(select(*columns).limit(1))
@@ -182,10 +185,12 @@ def create_app(
 
     api.include_router(create_catalog_router(current_account, storage))
     api.include_router(create_scan_router(current_account, storage))
+    api.include_router(create_ai_chat_router(current_account, storage))
     if (web_dist / "index.html").is_file():
         api.mount("/assets", StaticFiles(directory=web_dist / "assets"), name="web-assets")
 
         @api.get("/", include_in_schema=False)
+        @api.get("/ai-chat", include_in_schema=False)
         def web_index():
             return FileResponse(web_dist / "index.html", headers={"Cache-Control": "no-cache"})
 
