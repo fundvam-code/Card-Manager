@@ -1,0 +1,70 @@
+name: Intel Mac offline bundle
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/mac-offline.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Linux amd64 images
+        run: |
+          docker pull --platform linux/amd64 postgres:17
+          docker build --platform linux/amd64 --tag card-manager-api:latest .
+          docker tag card-manager-api:latest card-manager-migrate:latest
+      - name: Export and reload the bundle
+        run: |
+          docker image save postgres:17 card-manager-api:latest card-manager-migrate:latest \
+            | gzip -1 > card-manager-amd64.tar.gz
+          sha256sum card-manager-amd64.tar.gz > card-manager-amd64.tar.gz.sha256
+          docker image rm card-manager-api:latest card-manager-migrate:latest postgres:17
+          docker image load --input card-manager-amd64.tar.gz
+      - name: Test the imported images
+        run: |
+          docker compose --env-file .env.example up -d --no-build --pull never
+          curl --fail --show-error --retry 10 --retry-all-errors --retry-delay 2 http://127.0.0.1:8096/readyz
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          Test bundle for Intel Mac (Linux amd64 Docker containers).
+          Contains the Card Manager API, its migration image and PostgreSQL 17.
+
+          Use this bundle with the repository checkout at this release tag.
+          In that checkout, create `.env` from `.env.example` on the first run.
+          From the directory containing the downloaded archive, verify and import it:
+
+          ```sh
+          shasum -a 256 -c card-manager-amd64.tar.gz.sha256
+          docker load -i card-manager-amd64.tar.gz
+          ```
+
+          Then run these commands in the Card Manager checkout:
+
+          ```sh
+          docker compose up -d --no-build --pull never
+          curl -fsS http://127.0.0.1:8096/readyz
+          ```
+          NOTES
+          gh release create "offline-amd64-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            card-manager-amd64.tar.gz card-manager-amd64.tar.gz.sha256 \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "Card Manager test bundle for Intel Mac" --notes-file release-notes.md
+      - if: failure()
+        run: docker compose --env-file .env.example logs --no-color
+      - if: always()
+        run: docker compose --env-file .env.example down --volumes
