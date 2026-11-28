@@ -1,0 +1,9 @@
+*
+!card_manager/
+!card_manager/*.py
+!migrations/
+!migrations/env.py
+!migrations/versions/
+!migrations/versions/*.py
+!alembic.ini
+!pyproject.toml

@@ -1,0 +1,42 @@
+name: card-manager
+
+x-database-env: &database-env
+  CARD_MANAGER_DB_HOST: db
+  CARD_MANAGER_POSTGRES_PASSWORD: ${CARD_MANAGER_POSTGRES_PASSWORD:?Set CARD_MANAGER_POSTGRES_PASSWORD}
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: card_manager
+      POSTGRES_USER: card_manager
+      POSTGRES_PASSWORD: ${CARD_MANAGER_POSTGRES_PASSWORD:?Set CARD_MANAGER_POSTGRES_PASSWORD}
+    volumes:
+      - cards-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, card_manager, -d, card_manager]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build: .
+    environment: *database-env
+    depends_on:
+      db:
+        condition: service_healthy
+    command: [alembic, upgrade, head]
+
+  api:
+    build: .
+    environment:
+      <<: *database-env
+      CARD_MANAGER_COOKIE_SECURE: ${CARD_MANAGER_COOKIE_SECURE:-true}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${CARD_MANAGER_HTTP_PORT:-8096}:8000"
+
+volumes:
+  cards-db:

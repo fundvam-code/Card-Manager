@@ -1,0 +1,161 @@
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
+from pydantic import BaseModel, StringConstraints
+from sqlalchemy import delete, insert, select
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
+
+from card_manager.db import database_engine
+from card_manager.models import sessions, users
+from card_manager.security import normalize_username, token_hash, verify_password
+
+SESSION_COOKIE = "card_manager_session"
+SESSION_SECONDS = 8 * 60 * 60
+DUMMY_HASH = "00" * 16 + ":" + "00" * 32
+
+
+class Credentials(BaseModel):
+    username: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class Account(BaseModel):
+    id: int
+    username: str
+    role: str
+
+
+def unauthorized() -> HTTPException:
+    return HTTPException(status_code=401, detail="Требуется вход в систему")
+
+
+def create_app(engine: Engine | None = None, secure_cookie: bool = True) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(api: FastAPI):
+        api.state.engine = engine if engine is not None else database_engine()
+        try:
+            yield
+        finally:
+            if engine is None:
+                api.state.engine.dispose()
+
+    api = FastAPI(title="Card Manager", lifespan=lifespan)
+    account_columns = (users.c.id, users.c.username, users.c.role)
+    cookie_options = {"secure": secure_cookie, "httponly": True, "samesite": "strict", "path": "/"}
+
+    def current_account(
+        token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    ) -> Account:
+        if not token or len(token) != 43:
+            raise unauthorized()
+        with api.state.engine.connect() as connection:
+            row = connection.execute(
+                select(*account_columns)
+                .join(sessions, sessions.c.user_id == users.c.id)
+                .where(
+                    sessions.c.token_hash == token_hash(token),
+                    sessions.c.expires_at > int(time.time()),
+                    users.c.active.is_(True),
+                )
+            ).mappings().one_or_none()
+        if row is None:
+            raise unauthorized()
+        return Account.model_validate(dict(row))
+
+    def admin_account(account: Annotated[Account, Depends(current_account)]) -> Account:
+        if account.role != "admin":
+            raise HTTPException(status_code=403, detail="Требуется роль администратора")
+        return account
+
+    @api.get("/healthz")
+    def health():
+        return {"status": "ok"}
+
+    @api.get("/readyz")
+    def ready():
+        try:
+            with api.state.engine.connect() as connection:
+                connection.execute(select(users.c.id).limit(1))
+                connection.execute(select(sessions.c.token_hash).limit(1))
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=503, detail="База данных недоступна") from exc
+        return {"status": "ready"}
+
+    @api.post("/auth/login")
+    def login(
+        credentials: Credentials,
+        response: Response,
+        content_type: Annotated[str | None, Header()] = None,
+        previous_token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    ) -> Account:
+        if not content_type or content_type.split(";", 1)[0].strip().lower() != "application/json":
+            raise HTTPException(status_code=415, detail="Ожидается JSON")
+        try:
+            username = normalize_username(credentials.username)
+        except ValueError as exc:
+            raise unauthorized() from exc
+        with api.state.engine.connect() as connection:
+            row = connection.execute(
+                select(*account_columns, users.c.password_hash, users.c.active)
+                .where(users.c.username == username)
+            ).mappings().one_or_none()
+        if not verify_password(credentials.password, row["password_hash"] if row else DUMMY_HASH):
+            raise unauthorized()
+        if row is None or not row["active"]:
+            raise unauthorized()
+
+        token = secrets.token_urlsafe(32)
+        now = int(time.time())
+        with api.state.engine.begin() as connection:
+            if previous_token and len(previous_token) == 43:
+                connection.execute(delete(sessions).where(sessions.c.token_hash == token_hash(previous_token)))
+            connection.execute(
+                delete(sessions).where(sessions.c.user_id == row["id"], sessions.c.expires_at <= now)
+            )
+            connection.execute(
+                insert(sessions).values(token_hash=token_hash(token), user_id=row["id"],
+                                        expires_at=now + SESSION_SECONDS)
+            )
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, **cookie_options)
+        response.headers["Cache-Control"] = "no-store"
+        return Account.model_validate(dict(row))
+
+    @api.post("/auth/logout", status_code=204)
+    def logout(
+        x_card_manager_request: Annotated[str, Header()],
+        token: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    ) -> Response:
+        if x_card_manager_request != "1":
+            raise HTTPException(status_code=400, detail="Неверный заголовок запроса")
+        if token and len(token) == 43:
+            with api.state.engine.begin() as connection:
+                connection.execute(delete(sessions).where(sessions.c.token_hash == token_hash(token)))
+        response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+        response.delete_cookie(SESSION_COOKIE, **cookie_options)
+        return response
+
+    @api.get("/auth/me")
+    def me(account: Annotated[Account, Depends(current_account)], response: Response) -> Account:
+        response.headers["Cache-Control"] = "no-store"
+        return account
+
+    @api.get("/admin/users")
+    def list_users(
+        _: Annotated[Account, Depends(admin_account)], response: Response
+    ) -> list[Account]:
+        response.headers["Cache-Control"] = "no-store"
+        with api.state.engine.connect() as connection:
+            return [
+                Account.model_validate(dict(row))
+                for row in connection.execute(select(*account_columns).order_by(users.c.id)).mappings()
+            ]
+
+    return api
+
+
+application = create_app(secure_cookie=os.environ.get("CARD_MANAGER_COOKIE_SECURE", "true") != "false")
