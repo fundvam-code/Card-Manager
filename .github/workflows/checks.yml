@@ -9,6 +9,8 @@ jobs:
   foundation:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    env:
+      CARD_MANAGER_WORKER_TOKEN: browser-test-token-not-used-on-the-server
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,3 +44,13 @@ jobs:
         run: docker compose --env-file .env.example logs --no-color
       - if: always()
         run: docker compose --env-file .env.example down --volumes
+
+  vision-build:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile Apple Vision OCR for Intel Ventura
+        run: |
+          swiftc -target x86_64-apple-macos13.3 worker/ocr.swift -o "$RUNNER_TEMP/card-manager-ocr"
+          "$RUNNER_TEMP/card-manager-ocr" --languages | grep -F ru-RU

@@ -200,3 +200,80 @@ def test_login_rate_limit_ignores_spoofed_proxy_header(api, monkeypatch):
     response = login(client, password="incorrect")
     assert response.status_code == 429
     assert response.headers["Retry-After"] == "60"
+
+
+def scan_photo(colour):
+    data = io.BytesIO()
+    Image.new("RGB", (80, 60), colour).save(data, format="JPEG")
+    return data.getvalue()
+
+
+def test_scan_creates_draft_then_catalogue_item(api, monkeypatch):
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    worker = {"Authorization": f"Bearer {token}"}
+    assert client.post("/worker/claim").status_code == 401
+    assert login(client).status_code == 200
+    job_id = str(uuid4())
+    job_url = f"/scan/jobs/{job_id}"
+    assert client.put(job_url, headers=WRITE).json()["status"] == "draft"
+    assert client.get("/catalog/items").json() == []
+    assert client.post(f"{job_url}/submit", headers=WRITE).status_code == 409
+    cover, back = scan_photo("red"), scan_photo("blue")
+    assert client.put(f"{job_url}/photos/front", headers=WRITE, content=cover).status_code == 200
+    assert client.put(f"{job_url}/photos/back", headers=WRITE, content=back).status_code == 200
+    assert client.get(job_url).json()["sides"] == ["back", "front"]
+    assert login(client, "senior").status_code == 200
+    assert client.get(job_url).status_code == 404
+    assert client.get(f"{job_url}/photos/front").status_code == 404
+    assert login(client).status_code == 200
+    assert client.post(f"{job_url}/submit", headers=WRITE).json()["status"] == "queued"
+    assert client.put(f"{job_url}/photos/front", headers=WRITE, content=back).status_code == 409
+
+    claim = client.post("/worker/claim", headers=worker).json()
+    assert claim["id"] == job_id
+    assert client.post("/worker/claim", headers=worker).json() is None
+    leased = {**worker, "X-Scan-Lease": claim["lease"]}
+    assert client.post(f"/worker/{job_id}/heartbeat", headers=leased).status_code == 200
+    assert client.get(f"/worker/{job_id}/photos/front", headers=leased).content == cover
+    result = {
+        "lease": claim["lease"],
+        "proposal": {
+            "title": "Книга со снимка", "isbn": "9780306406158",
+            "ocr": {"front": "Книга со снимка"}, "model": "test-qwen",
+        },
+    }
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json=result).json()["status"] == "ready"
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json=result).json()["status"] == "ready"
+    draft = client.get(job_url).json()["proposal"]
+    assert draft["title"] == "Книга со снимка" and draft["author"] is None and draft["isbn"] is None
+    accepted = {**EXAMPLE_STOCK, "edition": {"title": draft["title"]}}
+    response = client.post(f"{job_url}/accept", headers=WRITE, json=accepted)
+    assert response.json() == {"id": job_id}, response.text
+    assert client.post(f"{job_url}/accept", headers=WRITE, json=accepted).json() == response.json()
+    card = client.get(f"/catalog/items/{job_id}").json()
+    assert card["edition"]["title"] == draft["title"] and len(card["photo_ids"]) == 2
+    assert client.get("/scan/jobs").json() == []
+
+
+def test_expired_scan_lease_cannot_complete_a_reissued_job(api, monkeypatch):
+    from card_manager.models import scan_jobs
+
+    client, engine = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    worker = {"Authorization": f"Bearer {token}"}
+    assert login(client).status_code == 200
+    job_id = str(uuid4())
+    job_url = f"/scan/jobs/{job_id}"
+    client.put(job_url, headers=WRITE)
+    client.put(f"{job_url}/photos/front", headers=WRITE, content=scan_photo("red"))
+    client.post(f"{job_url}/submit", headers=WRITE)
+    initial = client.post("/worker/claim", headers=worker).json()
+    with engine.begin() as connection:
+        connection.execute(update(scan_jobs).where(scan_jobs.c.id == job_id).values(expires_at=0))
+    reissued = client.post("/worker/claim", headers=worker).json()
+    assert reissued["id"] == initial["id"] and reissued["lease"] != initial["lease"]
+    old = {"lease": initial["lease"], "error": "old response"}
+    assert client.post(f"/worker/{job_id}/complete", headers=worker, json=old).status_code == 409

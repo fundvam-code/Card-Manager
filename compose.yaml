@@ -32,6 +32,7 @@ services:
     environment:
       <<: *database-env
       CARD_MANAGER_PHOTOS_DIR: /srv/photos
+      CARD_MANAGER_WORKER_TOKEN: ${CARD_MANAGER_WORKER_TOKEN:-}
       CARD_MANAGER_COOKIE_SECURE: ${CARD_MANAGER_COOKIE_SECURE:-true}
     depends_on:
       migrate:

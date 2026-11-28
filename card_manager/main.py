@@ -16,7 +16,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from card_manager.catalog import create_catalog_router
 from card_manager.db import database_engine
 from card_manager.login_guard import LoginGuard
-from card_manager.models import editions, photos, sessions, stock_items, users
+from card_manager.models import editions, photos, scan_jobs, scan_photos, sessions, stock_items, users
+from card_manager.scanning import create_scan_router
 from card_manager.security import normalize_username, token_hash, verify_password
 
 SESSION_COOKIE = "card_manager_session"
@@ -94,7 +95,7 @@ def create_app(
     def ready():
         try:
             with api.state.engine.connect() as connection:
-                for table in (users, sessions, editions, stock_items, photos):
+                for table in (users, sessions, editions, stock_items, photos, scan_jobs, scan_photos):
                     connection.execute(select(table.c[0]).limit(1))
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=503, detail="База данных недоступна") from exc
@@ -175,6 +176,7 @@ def create_app(
             ]
 
     api.include_router(create_catalog_router(current_account, storage))
+    api.include_router(create_scan_router(current_account, storage))
     if (web_dist / "index.html").is_file():
         api.mount("/assets", StaticFiles(directory=web_dist / "assets"), name="web-assets")
 

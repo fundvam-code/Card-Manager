@@ -24,4 +24,6 @@ docker compose --env-file .env.server -f compose.yaml -f compose.server.yaml ps 
 docker compose --env-file .env.server -f compose.yaml -f compose.server.yaml exec api python -m card_manager.manage admin admin
 ```
 
-После входа с телефона добавьте тестовую книгу, снимите обложку, дождитесь миниатюры и перезагрузите карточку. Подтвердите, что миниатюра осталась и открывает оригинал.
+После входа с телефона откройте «Снять книгу» и добавьте снимки. Для автоматического черновика запустите [OCR и Qwen на Mac](llm-mac.md).
+
+После изменения Caddyfile в работающей установке загрузите конфигурацию командой `docker compose --env-file .env.server -f compose.yaml -f compose.server.yaml exec -T https caddy reload --config /etc/caddy/Caddyfile`.

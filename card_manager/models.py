@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Integer, MetaData, String, Table, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Integer, MetaData, String, Table, UniqueConstraint
 
 metadata = MetaData()
 ROLES = ("manager", "senior_manager", "admin")
@@ -56,4 +56,31 @@ photos = Table(
     Column("media_type", String(24), nullable=False),
     Column("created_at", BigInteger, nullable=False),
     UniqueConstraint("item_id", "digest", name="unique_photo_per_item"),
+)
+
+scan_jobs = Table(
+    "scan_jobs",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("created_by", ForeignKey("users.id"), nullable=False, index=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("status", String(12), nullable=False, index=True),
+    Column("attempts", Integer, nullable=False),
+    Column("lease", String(36)),
+    Column("expires_at", BigInteger),
+    Column("proposal", JSON),
+    Column("error", String(300)),
+    CheckConstraint(
+        "status IN ('draft', 'queued', 'running', 'ready', 'failed', 'saved')",
+        name="valid_scan_status",
+    ),
+)
+
+scan_photos = Table(
+    "scan_photos",
+    metadata,
+    Column("scan_id", ForeignKey("scan_jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("side", String(20), primary_key=True),
+    Column("digest", String(64), nullable=False),
+    Column("media_type", String(24), nullable=False),
 )

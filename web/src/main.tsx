@@ -5,6 +5,7 @@ import {api, message, photoUrl, RequestError} from './api'
 import type {Account, Edition, Stock} from './api'
 import {enqueuePhoto, pendingPhotos, removePhoto} from './queue'
 import type {PendingPhoto} from './queue'
+import {ScanPanel} from './scan'
 import './style.css'
 
 const PAGE_SIZE = 24
@@ -74,6 +75,7 @@ function App() {
 }
 
 function Catalog({account}: {account: Account}) {
+  const [scanning, setScanning] = useState(false)
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
   const [items, setItems] = useState<Stock[]>([])
@@ -108,7 +110,7 @@ function Catalog({account}: {account: Account}) {
   }, [query, page, revision])
 
   useEffect(() => {
-    pendingPhotos(account.id).then(setPending).catch(error => setNotice(message(error)))
+    pendingPhotos(account.id).then(photos => setPending(photos.filter(photo => !photo.captureSide))).catch(error => setNotice(message(error)))
   }, [account.id])
 
   async function refreshItem(id: string) {
@@ -162,10 +164,22 @@ function Catalog({account}: {account: Account}) {
 
   const active = editing && editing !== 'new' ? editing : null
 
+  if (scanning) return <ScanPanel account={account}
+    onClose={() => setScanning(false)}
+    onSaved={async id => {
+      const item = await api<Stock>(`/catalog/items/${id}`)
+      setEditing(item)
+      setRevision(old => old + 1)
+      setScanning(false)
+    }} />
+
   return <>
     <section className="heading">
       <div><h1>Каталог книг</h1><p>Карточки, места хранения и остатки</p></div>
-      {!editing && <button onClick={() => {setEditing('new'); setNotice('')}}>Добавить книгу</button>}
+      {!editing && <div className="photo-buttons">
+        <button onClick={() => setScanning(true)}>Снять книгу</button>
+        <button className="secondary" onClick={() => {setEditing('new'); setNotice('')}}>Добавить вручную</button>
+      </div>}
     </section>
     {notice && <p className="notice" role="status">{notice}</p>}
     {pending.length > 0 && <section className="panel queue" aria-label="Фото к отправке">

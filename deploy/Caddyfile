@@ -31,9 +31,13 @@ https://{$CARD_MANAGER_PUBLIC_HOST}:8443 {
 		max_size 4096
 	}
 
+	request_body /worker/* {
+		max_size 131072
+	}
+
 	@photo_upload {
 		method PUT
-		path /catalog/items/*/photos/*
+		path /catalog/items/*/photos/* /scan/jobs/*/photos/*
 	}
 	request_body @photo_upload {
 		max_size 12582912

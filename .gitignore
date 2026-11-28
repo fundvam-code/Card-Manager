@@ -9,3 +9,4 @@ var/
 web/node_modules/
 web/dist/
 !.env.server.example
+worker/ocr

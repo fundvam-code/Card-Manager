@@ -16,7 +16,7 @@ async function run() {
     await page.getByLabel('Логин').fill('browser-test');
     await page.getByLabel('Пароль').fill('local-browser-test-password');
     await page.getByRole('button', { name: 'Войти' }).click();
-    await page.getByRole('button', { name: 'Добавить книгу' }).click();
+    await page.getByRole('button', { name: 'Добавить вручную' }).click();
     await page.getByLabel('Название').fill('Тестовая книга для камеры');
     await page.getByLabel('Состояние').fill('Хорошее');
     await page.getByLabel('Место хранения').fill('Полка А1');
@@ -69,6 +69,43 @@ async function run() {
     assert.equal(await page.getByRole('img', { name: /^Фотография книги/ }).count(), 1);
     assert.equal(uploads, 2);
     console.log('Camera input, interrupted upload, persisted queue and idempotent retry verified.');
+    await page.getByRole('button', { name: 'К каталогу' }).click();
+    await page.getByRole('button', { name: 'Снять книгу' }).click();
+    await page.getByRole('button', { name: 'Начать съёмку' }).click();
+    assert.equal(await page.getByLabel('Название').count(), 0, 'photos are taken before book metadata');
+    for (const label of ['Лицевая обложка', 'Задняя обложка', 'Корешок']) {
+      const [input] = await Promise.all([
+        page.waitForEvent('filechooser'),
+        page.getByRole('button', { name: `Снять: ${label}`, exact: true }).click(),
+      ]);
+      await input.setFiles({ name: 'scan.jpg', mimeType: 'image/jpeg', buffer: Buffer.from(photo, 'base64') });
+      await page.getByRole('img', { name: label, exact: true }).waitFor();
+    }
+    await page.getByRole('button', { name: 'Отправить на распознавание' }).click();
+    await page.getByText(/Ожидаем обработчик на Mac/).waitFor();
+
+    const headers = { Authorization: `Bearer ${process.env.CARD_MANAGER_WORKER_TOKEN}` };
+    const response = await page.request.post('/worker/claim', { headers });
+    assert.equal(response.status(), 200);
+    const job = await response.json();
+    assert.equal(job.sides.length, 3);
+    const completed = await page.request.post(`/worker/${job.id}/complete`, {
+      headers,
+      data: { lease: job.lease, proposal: {
+        title: 'Карточка из OCR', author: 'Тестовый автор',
+        model: 'test-qwen', ocr: { front: 'Карточка из OCR, Тестовый автор' },
+      } },
+    });
+    assert.equal(completed.status(), 200);
+    await page.getByRole('heading', { name: 'Черновик карточки' }).waitFor();
+    assert.equal(await page.getByLabel('Название').inputValue(), 'Карточка из OCR');
+    assert.equal(await page.getByLabel('Автор').inputValue(), 'Тестовый автор');
+    await page.getByLabel('Состояние').fill('Хорошее');
+    await page.getByLabel('Место хранения').fill('Полка А2');
+    await page.getByRole('button', { name: 'Сохранить карточку' }).click();
+    await page.getByRole('heading', { name: 'Карточка из OCR' }).waitFor();
+    console.log('Front, back and spine submitted before metadata; OCR/LLM draft accepted into the catalogue.');
+
   } finally {
     await browser.close();
   }
