@@ -5,3 +5,6 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+var/
+web/node_modules/
+web/dist/

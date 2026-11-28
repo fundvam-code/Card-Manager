@@ -1,7 +1,10 @@
+import io
 import time
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import create_engine, insert, select, update
 
 from card_manager.main import SESSION_COOKIE, create_app
@@ -26,7 +29,7 @@ def api(tmp_path):
             ],
         )
     try:
-        with TestClient(create_app(engine), base_url="https://testserver") as client:
+        with TestClient(create_app(engine, photo_storage=tmp_path / "photos"), base_url="https://testserver") as client:
             yield client, engine
     finally:
         engine.dispose()
@@ -106,3 +109,78 @@ def test_expired_and_disabled_accounts_are_rejected(api):
         connection.execute(update(users).where(users.c.username == "manager").values(active=False))
     assert client.get("/auth/me").status_code == 401
     assert login(client).status_code == 401
+
+
+WRITE = {"X-Card-Manager-Request": "1"}
+EXAMPLE_STOCK = {"condition": "Хорошее", "location": "Полка А1", "quantity": 3}
+EXAMPLE_EDITION = {"title": "Catalog Test", "author": "Test Writer", "isbn": "0-306-40615-2"}
+
+
+def new_stock(client):
+    item = f"/catalog/items/{uuid4()}"
+    response = client.put(item, headers=WRITE, json={**EXAMPLE_STOCK, "edition": EXAMPLE_EDITION})
+    assert response.status_code == 200, response.text
+    return item, response.json()
+
+
+def test_catalog_search_and_reuse_edition(api):
+    client, _ = api
+    assert client.get("/catalog/items").status_code == 401
+    assert login(client).status_code == 200
+    _, card = new_stock(client)
+    isbn = card["edition"]["isbn"]
+    assert isbn == "9780306406157"
+    assert len(client.get("/catalog/editions", params={"q": "test writer"}).json()) == 1
+    response = client.put(
+        f"/catalog/items/{uuid4()}", headers=WRITE,
+        json={**EXAMPLE_STOCK, "location": "Склад", "edition_id": card["edition"]["id"]},
+    )
+    assert response.status_code == 200
+    assert response.json()["edition"]["id"] == card["edition"]["id"]
+    assert len(client.get("/catalog/items", params={"q": isbn}).json()) == 2
+    assert len(client.get("/catalog/items", params={"q": "Склад"}).json()) == 1
+
+
+def test_catalog_writes_handle_retry_and_conflicting_stock_updates(api):
+    client, _ = api
+    assert login(client).status_code == 200
+    item, card = new_stock(client)
+    original = {**EXAMPLE_STOCK, "edition": EXAMPLE_EDITION}
+    assert client.put(item, headers=WRITE, json=original).json() == card
+    assert client.put(item, headers=WRITE, json={**original, "quantity": 2}).status_code == 409
+    assert client.patch(item, json={**EXAMPLE_STOCK, "version": 1}).status_code == 422
+    update_stock = {**EXAMPLE_STOCK, "quantity": 1, "version": 1}
+    saved = client.patch(item, headers=WRITE, json=update_stock)
+    assert saved.json()["version"] == 2
+    assert client.patch(item, headers=WRITE, json=update_stock).status_code == 409
+    assert client.get(item).json()["quantity"] == 1
+    assert client.patch(item, headers=WRITE, json={**update_stock, "quantity": -1, "version": 2}).status_code == 422
+    assert client.put(
+        f"/catalog/items/{uuid4()}", headers=WRITE,
+        json={**original, "edition": {"title": "Bad ISBN", "isbn": "9780306406158"}},
+    ).status_code == 422
+
+
+def test_photo_upload_retry_and_private_thumbnail(api):
+    client, _ = api
+    assert login(client).status_code == 200
+    item, _ = new_stock(client)
+    url = f"{item}/photos/{uuid4()}"
+    other_url = f"{item}/photos/{uuid4()}"
+    data = io.BytesIO()
+    Image.new("RGB", (800, 600), "red").save(data, format="PNG")
+    png = data.getvalue()
+    first = client.put(url, headers=WRITE, content=png)
+    assert first.status_code == 200, first.text
+    assert client.put(url, headers=WRITE, content=png).json() == first.json()
+    assert client.put(other_url, headers=WRITE, content=png).json() == first.json()
+    assert client.put(url, headers=WRITE, content=b"other").status_code == 409
+    assert client.put(other_url, headers=WRITE, content=b"<html>bad</html>").status_code == 415
+    assert len(client.get(item).json()["photo_ids"]) == 1
+    assert client.get(url).content == png
+    thumb = client.get(url, params={"thumbnail": True})
+    assert thumb.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(thumb.content)) as image:
+        assert image.size == (640, 480)
+    client.cookies.clear()
+    assert client.get(url).status_code == 401

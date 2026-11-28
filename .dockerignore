@@ -7,3 +7,9 @@
 !migrations/versions/*.py
 !alembic.ini
 !pyproject.toml
+!web/
+!web/package.json
+!web/tsconfig.json
+!web/index.html
+!web/src/
+!web/src/*

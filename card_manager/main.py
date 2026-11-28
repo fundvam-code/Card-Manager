@@ -2,16 +2,20 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints
 from sqlalchemy import delete, insert, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from card_manager.catalog import create_catalog_router
 from card_manager.db import database_engine
-from card_manager.models import sessions, users
+from card_manager.models import editions, photos, sessions, stock_items, users
 from card_manager.security import normalize_username, token_hash, verify_password
 
 SESSION_COOKIE = "card_manager_session"
@@ -34,7 +38,14 @@ def unauthorized() -> HTTPException:
     return HTTPException(status_code=401, detail="Требуется вход в систему")
 
 
-def create_app(engine: Engine | None = None, secure_cookie: bool = True) -> FastAPI:
+def create_app(
+    engine: Engine | None = None,
+    secure_cookie: bool = True,
+    photo_storage: Path | None = None,
+) -> FastAPI:
+    storage = photo_storage or Path(os.environ.get("CARD_MANAGER_PHOTOS_DIR", "var/photos"))
+    web_dist = Path(os.environ.get("CARD_MANAGER_WEB_DIST", "web/dist"))
+
     @asynccontextmanager
     async def lifespan(api: FastAPI):
         api.state.engine = engine if engine is not None else database_engine()
@@ -80,8 +91,8 @@ def create_app(engine: Engine | None = None, secure_cookie: bool = True) -> Fast
     def ready():
         try:
             with api.state.engine.connect() as connection:
-                connection.execute(select(users.c.id).limit(1))
-                connection.execute(select(sessions.c.token_hash).limit(1))
+                for table in (users, sessions, editions, stock_items, photos):
+                    connection.execute(select(table.c[0]).limit(1))
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=503, detail="База данных недоступна") from exc
         return {"status": "ready"}
@@ -154,6 +165,14 @@ def create_app(engine: Engine | None = None, secure_cookie: bool = True) -> Fast
                 Account.model_validate(dict(row))
                 for row in connection.execute(select(*account_columns).order_by(users.c.id)).mappings()
             ]
+
+    api.include_router(create_catalog_router(current_account, storage))
+    if (web_dist / "index.html").is_file():
+        api.mount("/assets", StaticFiles(directory=web_dist / "assets"), name="web-assets")
+
+        @api.get("/", include_in_schema=False)
+        def web_index():
+            return FileResponse(web_dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return api
 

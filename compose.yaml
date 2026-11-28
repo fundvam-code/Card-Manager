@@ -31,12 +31,16 @@ services:
     build: .
     environment:
       <<: *database-env
+      CARD_MANAGER_PHOTOS_DIR: /srv/photos
       CARD_MANAGER_COOKIE_SECURE: ${CARD_MANAGER_COOKIE_SECURE:-true}
     depends_on:
       migrate:
         condition: service_completed_successfully
+    volumes:
+      - card-photos:/srv/photos
     ports:
       - "127.0.0.1:${CARD_MANAGER_HTTP_PORT:-8096}:8000"
 
 volumes:
   cards-db:
+  card-photos:
