@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Integer, MetaData, String, Table, UniqueConstraint
+from sqlalchemy import JSON, BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Integer, MetaData, String, Table, UniqueConstraint, false
 
 metadata = MetaData()
 ROLES = ("manager", "senior_manager", "admin")
@@ -92,6 +92,7 @@ scan_jobs = Table(
     Column("proposal", JSON),
     Column("has_damage", Boolean),
     Column("rerun_version", Integer),
+    Column("auto_save", Boolean, nullable=False, server_default=false()),
     Column("chat_id", ForeignKey("ai_chats.id"), index=True),
     Column("chat_prompt", String(2000)),
     Column("chat_prices", String(8)),

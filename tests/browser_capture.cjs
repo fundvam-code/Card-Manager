@@ -95,26 +95,29 @@ async function run() {
     await page.getByText(/Ожидаем обработчик на Mac/).waitFor();
 
     const headers = { Authorization: `Bearer ${process.env.CARD_MANAGER_WORKER_TOKEN}` };
-    const response = await page.request.post('/worker/claim', { headers });
+    assert.equal(await (await page.request.post('/worker/claim', { headers })).json(), null);
+    const response = await page.request.post('/worker/claim?include_opencode=true', { headers });
     assert.equal(response.status(), 200);
     const job = await response.json();
     assert.equal(job.sides.length, 3);
     assert.equal(job.photos.filter(shot => shot.side === 'defects').length, 2);
     assert.equal(job.has_damage, true);
-    const completed = await page.request.post(`/worker/${job.id}/complete`, {
+    const request = {
       headers,
       data: { lease: job.lease, proposal: {
         title: 'Карточка из OCR', author: 'Тестовый автор',
-        model: 'test-qwen', ocr: { front: 'Карточка из OCR, Тестовый автор' },
+        model: 'test-opencode', ocr: { front: 'Карточка из OCR, Тестовый автор' },
       } },
-    });
-    assert.equal(completed.status(), 200);
-    await page.getByRole('heading', { name: 'Черновик карточки' }).waitFor();
-    assert.equal(await page.getByLabel('Название').inputValue(), 'Карточка из OCR');
-    assert.equal(await page.getByLabel('Автор').inputValue(), 'Тестовый автор');
-    assert.equal(await page.getByLabel('Состояние').inputValue(), 'С повреждениями');
-    await page.getByLabel('Место хранения').fill('Полка А2');
-    await page.getByRole('button', { name: 'Сохранить карточку' }).click();
+    };
+    const completions = await Promise.all([1, 2].map(() => page.request.post(`/worker/${job.id}/complete`, request)));
+    for (const completed of completions) assert.deepEqual(await completed.json(), { status: 'saved' });
+    await page.getByText('Карточка сохранена в каталоге.').waitFor();
+    const card = await (await page.request.get(`/catalog/items/${job.id}`)).json();
+    assert.equal(card.edition.title, 'Карточка из OCR');
+    assert.equal(card.edition.author, 'Тестовый автор');
+    assert.equal(card.condition, 'С повреждениями');
+    assert.equal(card.version, 1);
+    await page.getByRole('button', { name: 'Открыть карточку' }).click();
     await page.getByRole('heading', { name: 'Карточка из OCR' }).waitFor();
     page.once('dialog', dialog => dialog.accept());
     await page.getByRole('button', { name: 'Прогнать ИИ заново' }).click();
@@ -122,9 +125,9 @@ async function run() {
     const queued = await (await page.request.get(`/scan/jobs/${job.id}`)).json();
     assert.equal(queued.proposal, null);
     assert.equal(queued.photos.length, 5);
-    console.log('Optional shots, multiple damage photos, automatic draft and clean rerun verified.');
+    console.log('Optional shots, multiple damage photos, idempotent catalogue autosave and clean rerun verified.');
 
-    const rerun = await page.request.post('/worker/claim', { headers });
+    const rerun = await page.request.post('/worker/claim?include_opencode=true', { headers });
     assert.equal((await rerun.json()).id, job.id);
     await page.getByRole('link', { name: 'Чат с ИИ' }).click();
     await page.waitForURL('**/ai-chat');

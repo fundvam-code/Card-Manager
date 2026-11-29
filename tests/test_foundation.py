@@ -438,3 +438,150 @@ def test_ai_chat_keeps_photos_and_questions_private_and_replays_queue_safely(api
     assert second_claim["chat"] == {**followup, "previous_book": reply["book"], "history": [
         {"question": question["prompt"], "answer": answer["answer"]},
     ]}
+
+
+def test_opencode_scan_saves_catalogue_item_and_price_without_browser(api, monkeypatch, tmp_path):
+    import json
+    from urllib.parse import urlsplit
+
+    from worker import run
+    from worker.opencode import OpenCode
+
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert login(client).status_code == 200
+    job_id = uuid4()
+    scan_url = f"/scan/jobs/{job_id}"
+    stock_url = f"/catalog/items/{job_id}"
+    assert client.put(scan_url, headers=WRITE).status_code == 200
+    picture = scan_photo("green")
+    assert client.put(f"{scan_url}/photos/imprint", headers=WRITE, content=picture).status_code == 200
+    payload = {"auto_save": True, "no_damage": True}
+    assert client.post(f"{scan_url}/submit", headers=WRITE, json=payload).json()["auto_save"] is True
+    assert client.post("/worker/claim?include_chat=true", headers=headers).json() is None
+    claim = client.post("/worker/claim?include_opencode=true", headers=headers).json()
+    assert claim["id"] == str(job_id)
+    assert client.get(stock_url).status_code == 404
+    assert client.post("/auth/logout", headers=WRITE).status_code == 204
+
+    opencode = OpenCode("http://127.0.0.1:4096", "test-password", tmp_path, "ollama/test-qwen")
+    messages = []
+    replies = {
+        "book-metadata": {"книга": {"название": "Путеводитель по холмам", "авторы": ["Автор Тестовый"],
+                                    "isbn": "978-0-306-40615-7"}},
+        "book-pricing": {"offers": [{"source": "Тестовый магазин", "url": "https://books.example/offer",
+                                     "condition": "new", "price_rub": 500}]},
+    }
+
+    def request_opencode(path, *, payload=None, **options):
+        if path.startswith("/api/skill?"):
+            return {"data": [{"id": skill} for skill in replies]}
+        if path == "/api/session":
+            assert payload["model"] == {"providerID": "ollama", "id": "test-qwen"}
+            return {"data": {"id": "test-session"}}
+        if path == "/api/session/test-session/prompt":
+            skill = payload["skills"][0]["id"]
+            messages.append((skill, payload["text"]))
+            return {"data": {"id": skill}}
+        if path == "/api/experimental/session/test-session/wait":
+            assert options["method"] == "POST"
+            return None
+        assert path == "/api/session/test-session/message?order=desc&limit=50"
+        skill = messages[-1][0]
+        return {"data": [{"type": "idle", "outcome": "succeeded"},
+                         {"type": "assistant", "content": [{"type": "text", "text": json.dumps(replies[skill])}]},
+                         {"type": "user", "id": skill}]}
+
+    def photo_download(req, *, timeout):
+        response = client.get(urlsplit(req.full_url).path, headers=dict(req.header_items()))
+        assert response.status_code == 200
+        return io.BytesIO(response.content)
+
+    def ocr(_program, image):
+        assert image.read_bytes() == picture
+        return "Путеводитель по холмам. ISBN 978-0-306-40615-7"
+
+    completions = []
+
+    def server_json(url, *, body, headers):
+        response = client.post(urlsplit(url).path, json=body, headers=headers)
+        assert response.status_code == 200, response.text
+        if url.endswith("/complete"):
+            completions.append((body, response.json()))
+        return response.json()
+
+    def open_library(_request, fields):
+        assert fields["isbn"] == "9780306406157"
+        return {"text": "В путеводителе подробно описаны местные маршруты по холмам.",
+                "source": {"source": "Open Library", "url": "https://openlibrary.org/works/OL42W"}}
+
+    monkeypatch.setattr(opencode, "request", request_opencode)
+    monkeypatch.setattr(run, "urlopen", photo_download)
+    monkeypatch.setattr(run, "recognize_image", ocr)
+    monkeypatch.setattr(run, "json_request", server_json)
+    monkeypatch.setattr(run, "library_description", open_library)
+    assert opencode.ready()
+    worker = run.Worker("https://testserver", token, opencode.url, "ollama/test-qwen", "ocr", "opencode", "", "", opencode)
+    worker.process(claim)
+    assert [skill for skill, _ in messages] == ["book-metadata", "book-pricing"]
+    assert "Путеводитель по холмам" in messages[0][1] and "9780306406157" in messages[1][1]
+    completed = f"/worker/{job_id}/complete"
+    assert completions[0][1] == {"status": "saved"}
+    assert client.post(completed, headers=headers, json=completions[0][0]).json() == {"status": "saved"}
+    assert login(client).status_code == 200
+    item = client.get(stock_url).json()
+    assert item["edition"]["title"] == "Путеводитель по холмам"
+    assert item["edition"]["description"] == "В путеводителе подробно описаны местные маршруты по холмам."
+    assert item["condition"] == "Новая" and item["location"] is None and item["quantity"] is None
+    assert item["price_research"]["median_rub"] == 500 and len(item["photo_ids"]) == 1
+    assert len(client.get("/catalog/items").json()) == 1
+    assert client.get(scan_url).json()["status"] == "saved"
+
+
+def test_auto_scan_fallback_and_rerun_preserve_stock_versions(api, monkeypatch):
+    client, _ = api
+    token = "worker-api-test-token-longer-than-32-bytes"
+    monkeypatch.setenv("CARD_MANAGER_WORKER_TOKEN", token)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert login(client).status_code == 200
+    job_id = uuid4()
+    scan_url = f"/scan/jobs/{job_id}"
+    item_url = f"/catalog/items/{job_id}"
+    done_url = f"/worker/{job_id}/complete"
+    claim_url = "/worker/claim?include_opencode=true"
+    assert client.put(scan_url, headers=WRITE).status_code == 200
+    assert client.put(f"{scan_url}/photos/front", headers=WRITE, content=scan_photo("red")).status_code == 200
+    assert client.post(f"{scan_url}/submit", headers=WRITE, json={"auto_save": True}).status_code == 200
+
+    def complete(**fields):
+        lease = client.post(claim_url, headers=headers).json()["lease"]
+        response = client.post(done_url, headers=headers, json={"lease": lease,
+                               "proposal": {"model": "test-opencode", "ocr": {}, **fields}})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert complete(isbn="9780306406158") == {"status": "ready"}
+    assert client.get(item_url).status_code == 404
+    assert "ISBN" in client.get(scan_url).json()["error"]
+    assert client.post(f"{scan_url}/accept", headers=WRITE, json={
+        **EXAMPLE_STOCK, "edition": {"title": "Введённое название"},
+    }).status_code == 200
+    original = client.get(item_url).json()
+    assert client.post(f"{scan_url}/rerun", headers=WRITE).json()["auto_save"] is True
+    assert complete(title="Исправленное название", price_research={"status": "unavailable"}) == {"status": "saved"}
+    changed = client.get(item_url).json()
+    assert changed["edition"]["title"] == "Исправленное название"
+    assert changed["price_research"]["status"] == "unavailable"
+    assert changed["photo_ids"] == original["photo_ids"]
+    for field, expected in EXAMPLE_STOCK.items():
+        assert changed[field] == expected
+    assert changed["version"] == original["version"] + 1
+
+    assert client.post(f"{scan_url}/rerun", headers=WRITE).json()["status"] == "queued"
+    edited = client.patch(item_url, headers=WRITE, json={**EXAMPLE_STOCK, "version": changed["version"], "quantity": 1})
+    assert edited.status_code == 200
+    assert complete(title="Устаревший прогон") == {"status": "ready"}
+    assert client.get(item_url).json() == edited.json()
+    assert "карточка изменилась" in client.get(scan_url).json()["error"]

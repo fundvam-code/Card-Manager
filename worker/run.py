@@ -1,4 +1,4 @@
-"""Run Apple Vision OCR and the local Ollama or llama.cpp model on the Mac."""
+"""Run Apple Vision OCR and a configured book model on the Mac."""
 
 import base64
 import json
@@ -16,10 +16,12 @@ if __package__:
     from .pricing import search_listings
     from .ai_chat import make_chat_reply, ocr_excerpt
     from .descriptions import excerpt_options, library_description, select_excerpt
+    from .opencode import DEFAULT_URL, LOCAL_PROVIDERS, OpenCode, metadata_fields, price_research
 else:
     from pricing import search_listings
     from ai_chat import make_chat_reply, ocr_excerpt
     from descriptions import excerpt_options, library_description, select_excerpt
+    from opencode import DEFAULT_URL, LOCAL_PROVIDERS, OpenCode, metadata_fields, price_research
 
 
 FIELD_LENGTHS = {"title": 240, "author": 180, "isbn": 32, "publisher": 180, "binding": 80}
@@ -141,7 +143,7 @@ def source_description(model_url, model, backend, reference):
         return {"description": reference["text"][:700], "description_source": reference["source"]}
     options = excerpt_options(reference["text"])
     index = None
-    if options:
+    if options and backend != "opencode":
         try:
             answer = local_json(model_url, model, backend, [
                 {"role": "system", "content": "Выбери номер предложения, которое лучше всего кратко описывает книгу. "
@@ -157,7 +159,7 @@ def source_description(model_url, model, backend, reference):
 
 
 class Worker:
-    def __init__(self, server, token, model_url, model, ocr, backend, search_key, search_folder):
+    def __init__(self, server, token, model_url, model, ocr, backend, search_key, search_folder, opencode=None):
         self.server = server
         self.headers = {"Authorization": f"Bearer {token}"}
         self.model_url = model_url
@@ -166,6 +168,7 @@ class Worker:
         self.backend = backend
         self.search_key = search_key
         self.search_folder = search_folder
+        self.opencode = opencode
 
     def catalogue_reference(self, endpoint, headers, fields):
         try:
@@ -197,6 +200,37 @@ class Worker:
             catalogue_reference=lambda fields: self.catalogue_reference(endpoint, headers, fields),
             json_request=json_request, search_key=self.search_key, search_folder=self.search_folder,
         )
+
+    def scan_proposal(self, job, endpoint, headers, evidence):
+        if self.opencode is not None:
+            fields, prices = self.scan_with_opencode(job, evidence)
+            reference = self.catalogue_reference(endpoint, headers, fields) or library_description(json_request, fields)
+        else:
+            fields = extract_fields(self.model_url, self.model, evidence, backend=self.backend)
+            reference = self.catalogue_reference(endpoint, headers, fields)
+            prices, listing = search_listings(
+                json_request, self.search_key, self.search_folder, fields, job.get("has_damage"),
+            )
+            reference = reference or listing or library_description(json_request, fields)
+        description = source_description(self.model_url, self.model, self.backend, reference)
+        return {**fields, **description, "ocr": evidence, "model": self.model, "price_research": prices}
+
+    def scan_with_opencode(self, job, evidence):
+        if not any(evidence.values()):
+            return clean_book({}), {"status": "not_found"}
+        session = self.opencode.session()
+        print(f"Job {job['id']}: OpenCode session {session}", flush=True)
+        fields = clean_book(metadata_fields(self.opencode.metadata(session, evidence)))
+        isbn = fields["isbn"]
+        if not isbn:
+            return fields, {"status": "not_found"}
+        try:
+            has_damage = job.get("has_damage")
+            prices = price_research(self.opencode.pricing(session, isbn, has_damage), has_damage)
+        except (URLError, OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"Job {job['id']}: book-pricing unavailable ({type(exc).__name__})", flush=True)
+            prices = {"status": "unavailable"}
+        return fields, prices
 
     def process(self, job):
         endpoint = f"{self.server}/worker/{job['id']}"
@@ -256,16 +290,7 @@ class Worker:
             if chat:
                 outcome["chat_reply"] = self.reply_to_chat(job, endpoint, headers, texts, visual)
             else:
-                fields = extract_fields(self.model_url, self.model, evidence, backend=self.backend)
-                reference = self.catalogue_reference(endpoint, headers, fields)
-                prices, listing = search_listings(
-                    json_request, self.search_key, self.search_folder, fields, job.get("has_damage"),
-                )
-                reference = reference or listing or library_description(json_request, fields)
-                description = source_description(self.model_url, self.model, self.backend, reference)
-                outcome["proposal"] = {
-                    **fields, **description, "ocr": evidence, "model": self.model, "price_research": prices,
-                }
+                outcome["proposal"] = self.scan_proposal(job, endpoint, headers, evidence)
         except (subprocess.SubprocessError, URLError, OSError, ValueError,
                 KeyError, TypeError, IndexError, AttributeError) as exc:
             print(f"Job {job['id']} failed ({type(exc).__name__}).", flush=True)
@@ -288,16 +313,27 @@ class Worker:
             stop.set()
 
     def run(self):
+        if self.opencode is not None:
+            claim_url = self.server + "/worker/claim?include_opencode=true"
+            ready = self.opencode.ready
+            waiting = "Waiting for OpenCode and both book skills."
+        else:
+            claim_url = self.server + "/worker/claim?include_chat=true"
+            waiting = "Waiting for the local model."
+
+            def ready():
+                return model_ready(self.model_url, self.backend, self.model)
+
         while True:
             try:
-                if model_ready(self.model_url, self.backend, self.model):
-                    job = json_request(self.server + "/worker/claim?include_chat=true", body={}, headers=self.headers)
+                if ready():
+                    job = json_request(claim_url, body={}, headers=self.headers)
                     if job:
                         print(f"Processing {job['id']}", flush=True)
                         self.process(job)
                         continue
                 else:
-                    print("Waiting for the local model.", flush=True)
+                    print(waiting, flush=True)
             except HTTPError as exc:
                 print(f"Card Manager returned HTTP {exc.code}.", flush=True)
             except (URLError, OSError, ValueError):
@@ -306,13 +342,14 @@ class Worker:
 
 
 def main():
-    server = os.environ["CARD_MANAGER_SERVER"].rstrip("/")
-    token = os.environ["CARD_MANAGER_WORKER_TOKEN"]
+    server = os.environ.get("CARD_MANAGER_SERVER", "").rstrip("/")
+    token = os.environ.get("CARD_MANAGER_WORKER_TOKEN", "")
     backend = os.environ.get("CARD_MANAGER_MODEL_BACKEND", "llama.cpp")
     defaults = {"ollama": ("http://127.0.0.1:11434", "qwen3-vl:2b"),
-                "llama.cpp": ("http://127.0.0.1:11435", "card-manager-qwen")}
+                "llama.cpp": ("http://127.0.0.1:11435", "card-manager-qwen"),
+                "opencode": (DEFAULT_URL, "")}
     if backend not in defaults:
-        raise SystemExit("CARD_MANAGER_MODEL_BACKEND must be ollama or llama.cpp.")
+        raise SystemExit("CARD_MANAGER_MODEL_BACKEND must be ollama, llama.cpp or opencode.")
     default_url, default_model = defaults[backend]
     model_url = os.environ.get("CARD_MANAGER_MODEL_URL", default_url).rstrip("/")
     model = os.environ.get("CARD_MANAGER_MODEL_ID", default_model)
@@ -323,10 +360,27 @@ def main():
         raise SystemExit("The model address must be local to this Mac.")
     if not os.access(ocr, os.X_OK):
         raise SystemExit("Compile the OCR tool first and set CARD_MANAGER_OCR to its path.")
+    opencode = None
+    if backend == "opencode":
+        endpoint = urlsplit(model_url)
+        if endpoint.scheme not in {"http", "https"} or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+            raise SystemExit("Set CARD_MANAGER_MODEL_URL to the local OpenCode HTTP address.")
+        password = os.environ.get("OPENCODE_PASSWORD") or os.environ.get("OPENCODE_SERVER_PASSWORD")
+        workspace = Path(os.environ.get("CARD_MANAGER_OPENCODE_WORKSPACE", ".")).expanduser().resolve()
+        if not password or not workspace.is_dir():
+            raise SystemExit("Set OPENCODE_PASSWORD and the path to the OpenCode project.")
+        try:
+            opencode = OpenCode(model_url, password, workspace, model,
+                                agent=os.environ.get("CARD_MANAGER_OPENCODE_AGENT", "plan"))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        if opencode.model["providerID"] not in LOCAL_PROVIDERS and os.environ.get("CARD_MANAGER_OPENCODE_ALLOW_CLOUD") != "1":
+            raise SystemExit("For a cloud model, set CARD_MANAGER_OPENCODE_ALLOW_CLOUD=1 to allow sending OCR text.")
     Worker(
         server, token, model_url, model, ocr, backend,
         os.environ.get("CARD_MANAGER_YANDEX_SEARCH_KEY", ""),
         os.environ.get("CARD_MANAGER_YANDEX_FOLDER", ""),
+        opencode=opencode,
     ).run()
 
 

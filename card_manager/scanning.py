@@ -62,7 +62,11 @@ class WorkerResult(BaseModel):
         return self
 
 
-class SubmitScan(BaseModel):
+class ScanMode(BaseModel):
+    auto_save: bool | None = None
+
+
+class SubmitScan(ScanMode):
     no_damage: bool | None = None
 
 
@@ -112,7 +116,8 @@ def _scan_data(connection, job):
     return {
         "id": job["id"], "status": job["status"], "proposal": job["proposal"],
         "error": job["error"], "sides": list(dict.fromkeys(shot["side"] for shot in shots)),
-        "photos": shots, "has_damage": job["has_damage"], "stock": dict(stock) if stock else None,
+        "photos": shots, "has_damage": job["has_damage"], "auto_save": job["auto_save"],
+        "stock": dict(stock) if stock else None,
     }
 
 
@@ -137,6 +142,50 @@ def _edition_for_accepted_card(job, card):
         source = None
     edition["description_source"] = source if edition["description"] else None
     return edition
+
+
+def _rerun_stock(connection, job):
+    return connection.execute(select(
+        stock_items.c.condition, stock_items.c.location, stock_items.c.quantity,
+    ).where(
+        stock_items.c.id == job["id"], stock_items.c.version == job["rerun_version"],
+    ).with_for_update()).mappings().one_or_none()
+
+
+def _save_scan_card(connection, job, card, stock=None):
+    key = job["id"]
+    fields = card.model_dump(exclude={"edition"})
+    if stock is not None:
+        for field in fields.keys() - card.model_fields_set:
+            fields[field] = stock[field]
+    if not fields["condition"] and job["has_damage"] is not None and (stock is None or not job["auto_save"]):
+        fields["condition"] = "С повреждениями" if job["has_damage"] else "Новая"
+    price_research = _price_for_accepted_card(job, card, fields["condition"])
+    edition_values = _edition_for_accepted_card(job, card)
+    if stock is not None:
+        edition_id = str(uuid4())
+        connection.execute(insert(editions).values(id=edition_id, **edition_values))
+        connection.execute(update(stock_items).where(stock_items.c.id == key).values(
+            edition_id=edition_id, version=stock_items.c.version + 1, price_research=price_research, **fields,
+        ))
+        return
+
+    connection.execute(insert(editions).values(id=key, **edition_values))
+    connection.execute(insert(stock_items).values(
+        id=key, edition_id=key, created_by=job["created_by"], version=1,
+        create_hash=hashlib.sha256(card.model_dump_json().encode()).hexdigest(),
+        price_research=price_research, **fields,
+    ))
+    ordered_shots = sorted(_shots(connection, key), key=lambda shot: shot["side"] != "front")
+    digests = set()
+    for shot in ordered_shots:
+        if shot["digest"] in digests:
+            continue
+        digests.add(shot["digest"])
+        connection.execute(insert(photos).values(
+            item_id=key, id=str(uuid4()), digest=shot["digest"],
+            media_type=shot["media_type"], created_at=time.time_ns(),
+        ))
 
 
 def _worker_auth(authorization: Annotated[str | None, Header()] = None):
@@ -281,13 +330,15 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
                     if not supplied.no_damage and not damage_photos:
                         raise HTTPException(409, "Добавьте фото повреждений")
                     has_damage = not supplied.no_damage
+                mode = supplied.auto_save if supplied is not None else None
                 connection.execute(update(scan_jobs).where(scan_jobs.c.id == key).values(
                     status="queued", attempts=0, error=None, lease=None, expires_at=None, has_damage=has_damage,
+                    auto_save=job["auto_save"] if mode is None else mode,
                 ))
         return read(job_id, request, account)
 
     @scanner.post("/{job_id}/rerun", dependencies=write)
-    def rerun(job_id: UUID, request: Request, account=Depends(current_account)):
+    def rerun(job_id: UUID, request: Request, supplied: ScanMode | None = None, account=Depends(current_account)):
         key = str(job_id)
         with request.app.state.engine.begin() as connection:
             job = _owner_job(connection, key, account.id, lock=True)
@@ -296,9 +347,10 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
             if job["status"] not in ("ready", "failed", "saved"):
                 raise HTTPException(409, "Сначала отправьте снимки на распознавание")
             version = connection.scalar(select(stock_items.c.version).where(stock_items.c.id == key))
+            mode = supplied.auto_save if supplied is not None else None
             connection.execute(update(scan_jobs).where(scan_jobs.c.id == key).values(
                 status="queued", attempts=0, error=None, lease=None, expires_at=None,
-                proposal=None, rerun_version=version,
+                proposal=None, rerun_version=version, auto_save=job["auto_save"] if mode is None else mode,
             ))
         return read(job_id, request, account)
 
@@ -311,51 +363,19 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
                 return {"id": key}
             if job["status"] != "ready":
                 raise HTTPException(409, "Распознавание ещё не завершено")
-            fields = card.model_dump(exclude={"edition"})
+            stock = None
             if job["rerun_version"] is not None:
-                stock = connection.execute(select(
-                    stock_items.c.condition, stock_items.c.location, stock_items.c.quantity,
-                ).where(
-                    stock_items.c.id == key, stock_items.c.version == job["rerun_version"],
-                ).with_for_update()).mappings().one_or_none()
+                stock = _rerun_stock(connection, job)
                 if stock is None:
                     raise HTTPException(409, "Карточка изменилась. Запустите повторный прогон ещё раз.")
-                for field in fields.keys() - card.model_fields_set:
-                    fields[field] = stock[field]
-            if not fields["condition"] and job["has_damage"] is not None:
-                fields["condition"] = "С повреждениями" if job["has_damage"] else "Новая"
-            price_research = _price_for_accepted_card(job, card, fields["condition"])
-            edition_values = _edition_for_accepted_card(job, card)
-            if job["rerun_version"] is not None:
-                edition_id = str(uuid4())
-                connection.execute(insert(editions).values(id=edition_id, **edition_values))
-                connection.execute(update(stock_items).where(stock_items.c.id == key).values(
-                    edition_id=edition_id, version=stock_items.c.version + 1, price_research=price_research, **fields,
-                ))
-            else:
-                connection.execute(insert(editions).values(id=key, **edition_values))
-                connection.execute(insert(stock_items).values(
-                    id=key, edition_id=key, created_by=account.id, version=1,
-                    create_hash=hashlib.sha256(card.model_dump_json().encode()).hexdigest(),
-                    price_research=price_research, **fields,
-                ))
-                ordered_shots = sorted(_shots(connection, key), key=lambda shot: shot["side"] != "front")
-                digests = set()
-                for shot in ordered_shots:
-                    if shot["digest"] in digests:
-                        continue
-                    digests.add(shot["digest"])
-                    connection.execute(insert(photos).values(
-                        item_id=key, id=str(uuid4()), digest=shot["digest"],
-                        media_type=shot["media_type"], created_at=time.time_ns(),
-                    ))
+            _save_scan_card(connection, job, card, stock)
             connection.execute(update(scan_jobs).where(scan_jobs.c.id == key).values(
-                status="saved", rerun_version=None,
+                status="saved", rerun_version=None, error=None,
             ))
         return {"id": key}
 
     @worker.post("/claim")
-    def claim(request: Request, include_chat: bool = False):
+    def claim(request: Request, include_chat: bool = False, include_opencode: bool = False):
         now = int(time.time())
         expired = and_(scan_jobs.c.status == "running", scan_jobs.c.expires_at <= now)
         with request.app.state.engine.begin() as connection:
@@ -367,6 +387,8 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
             )
             if not include_chat:
                 query = query.where(scan_jobs.c.chat_id.is_(None))
+            if not include_opencode:
+                query = query.where(scan_jobs.c.auto_save.is_(False))
             job = connection.execute(query.order_by(scan_jobs.c.created_at).limit(1)
                                      .with_for_update(skip_locked=True)).mappings().first()
             if job is None:
@@ -478,8 +500,20 @@ def create_scan_router(current_account, storage: Path) -> APIRouter:
                 if found and (invalid_isbn or unknown_condition or any(offer["condition"] != condition for offer in found)):
                     proposal["price_research"] = PriceResearch(status="not_found").evidence()
             status = "ready" if proposal is not None else "failed"
+            error = supplied.error
+            if proposal is not None and job["auto_save"]:
+                stock = _rerun_stock(connection, job) if job["rerun_version"] is not None else None
+                if job["rerun_version"] is not None and stock is None:
+                    error = "За время обработки карточка изменилась. Запустите повторный прогон ещё раз."
+                elif not (proposal["title"] or proposal["isbn"]):
+                    error = "Название и ISBN не распознаны. Проверьте черновик по снимкам."
+                else:
+                    card = AcceptScan(edition=EditionFields.model_validate(proposal))
+                    _save_scan_card(connection, {**job, "proposal": proposal}, card, stock)
+                    status = "saved"
             connection.execute(update(scan_jobs).where(scan_jobs.c.id == key).values(
-                status=status, proposal=proposal, error=supplied.error, expires_at=None,
+                status=status, proposal=proposal, error=error, expires_at=None,
+                rerun_version=None if status == "saved" else job["rerun_version"],
             ))
         return {"status": status}
 

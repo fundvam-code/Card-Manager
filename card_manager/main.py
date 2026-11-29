@@ -99,7 +99,7 @@ def create_app(
                 required_columns = (
                     (users.c.id,), (sessions.c.token_hash,), (editions.c.description_source,),
                     (stock_items.c.price_research,), (photos.c.id,),
-                    (scan_jobs.c.has_damage, scan_jobs.c.rerun_version),
+                    (scan_jobs.c.has_damage, scan_jobs.c.rerun_version, scan_jobs.c.auto_save),
                     (scan_jobs.c.chat_id, scan_jobs.c.chat_prompt, scan_jobs.c.chat_prices),
                     (scan_photos.c.photo_id,), (ai_chats.c.id,), (ai_chat_photos.c.chat_id,),
                 )

@@ -28,6 +28,7 @@ type Scan = {
   sides: string[]
   photos: Shot[]
   has_damage: boolean | null
+  auto_save: boolean
   stock: {condition: string | null; location: string | null; quantity: number | null} | null
   error: string | null
 }
@@ -80,10 +81,10 @@ export function ScanPanel({account, initialId, onClose, onSaved}: {
 
   useEffect(() => {
     let mounted = true
-    api<Scan[]>('/scan/jobs').then(values => {
+    Promise.all([api<Scan[]>('/scan/jobs'), initialId ? api<Scan>(scanPath(initialId)) : null]).then(([values, opened]) => {
       if (!mounted) return
-      const selected = values.find(value => value.id === initialId) ?? values[0]
-      setJobs(values)
+      const selected = opened ?? values[0]
+      setJobs(opened ? [opened, ...values.filter(value => value.id !== opened.id)] : values)
       setJob(selected ?? null)
       setNoDamage(selected?.has_damage === false)
     }).catch(error => {
@@ -108,14 +109,20 @@ export function ScanPanel({account, initialId, onClose, onSaved}: {
     if (!job || !['queued', 'running'].includes(job.status)) return
     const id = job.id
     let mounted = true
-    const refresh = () => {
-      void api<Scan>(scanPath(id)).then(value => {
-        if (mounted) updateJob(value)
-      }).catch(error => {
+    let timer: number
+    async function refresh() {
+      try {
+        const value = await api<Scan>(scanPath(id))
+        if (!mounted) return
+        updateJob(value)
+        setError('')
+        if (!['queued', 'running'].includes(value.status)) return
+      } catch (error) {
         if (mounted) setError(message(error))
-      })
+      }
+      if (mounted) timer = window.setTimeout(refresh, 3000)
     }
-    const timer = window.setInterval(refresh, 3000)
+    timer = window.setTimeout(refresh, 3000)
     return () => {mounted = false; window.clearInterval(timer)}
   }, [job?.id, job?.status])
 
@@ -192,7 +199,7 @@ export function ScanPanel({account, initialId, onClose, onSaved}: {
       const decision = job.status === 'draft'
         ? (noDamage ? true : job.sides.includes('defects') ? false : null)
         : (job.has_damage === null ? null : !job.has_damage)
-      const body = JSON.stringify({no_damage: decision})
+      const body = JSON.stringify({no_damage: decision, auto_save: true})
       updateJob(await api<Scan>(`${scanPath(job.id)}/submit`, {method: 'POST', body}))
     } catch (error) {
       setError(message(error))
@@ -206,10 +213,24 @@ export function ScanPanel({account, initialId, onClose, onSaved}: {
     setBusy(true)
     setError('')
     try {
-      updateJob(await api<Scan>(`${scanPath(job.id)}/rerun`, {method: 'POST'}))
+      updateJob(await api<Scan>(`${scanPath(job.id)}/rerun`, {
+        method: 'POST', body: JSON.stringify({auto_save: true}),
+      }))
     } catch (error) {
       setError(message(error))
     } finally {
+      setBusy(false)
+    }
+  }
+
+  async function openSaved() {
+    if (!job) return
+    setBusy(true)
+    setError('')
+    try {
+      await onSaved(job.id)
+    } catch (error) {
+      setError(message(error))
       setBusy(false)
     }
   }
@@ -287,12 +308,18 @@ export function ScanPanel({account, initialId, onClose, onSaved}: {
           onClick={() => void submit()}>Отправить на распознавание</button>
       </>}
       {job?.status === 'queued' && <p className="notice" role="status">Снимки сохранены. Ожидаем обработчик на Mac.</p>}
-      {job?.status === 'running' && <p className="notice" role="status">Mac распознаёт снимки и собирает карточку.</p>}
+      {job?.status === 'running' && <p className="notice" role="status">{job.auto_save
+        ? 'OpenCode на Mac обрабатывает снимки и собирает карточку.' : 'Mac распознаёт снимки и собирает карточку.'}</p>}
+      {job?.status === 'saved' && <>
+        <p className="notice" role="status">Карточка сохранена в каталоге.</p>
+        <button disabled={busy} onClick={() => void openSaved()}>Открыть карточку</button>
+      </>}
       {job?.status === 'failed' && <div className="error" role="alert">
         <p>{job.error}</p>
         <button className="secondary" disabled={busy} onClick={() => void submit()}>Повторить распознавание</button>
       </div>}
       {job?.status === 'ready' && job.proposal && <>
+        {job.error && <p className="notice" role="status">{job.error}</p>}
         <button className="secondary compact" disabled={busy} onClick={() => void rerun()}>Прогнать ИИ заново</button>
         <Review key={job.id} job={job} proposal={job.proposal} onSaved={onSaved} onBusy={setBusy} />
       </>}

@@ -130,3 +130,29 @@ def test_ai_chat_passes_actual_photos_and_grounded_price_sources_to_model(monkey
     assert result["visual"] and len(result["ocr"]) == 2
     assert result["consulted"] == [1, 2] and result["observations"] == ["ISBN на снимке"]
     assert [source["url"] for source in result["sources"]] == ["https://books.example/record", "https://books.example/one"]
+
+
+def test_opencode_pricing_failure_keeps_metadata_and_invalid_isbn_skips_pricing():
+    import json
+    from types import SimpleNamespace
+
+    returned = {"title": "Sample Book", "isbn": "9780306406157"}
+    pricing_requests = []
+
+    def pricing(session, isbn, condition):
+        pricing_requests.append((session, isbn, condition))
+        raise ValueError("Broken pricing output")
+
+    opencode = SimpleNamespace(session=lambda: "test-session", pricing=pricing,
+                               metadata=lambda *_: json.dumps(returned))
+    worker = run.Worker("https://testserver", "test-token", "http://127.0.0.1:4096", "ollama/test", "ocr",
+                        "opencode", "", "", opencode)
+    fields, prices = worker.scan_with_opencode({"id": "job", "has_damage": True}, {"front": "Sample Book"})
+    assert fields["title"] == "Sample Book" and fields["isbn"] == "9780306406157"
+    assert prices == {"status": "unavailable"}
+    assert pricing_requests == [("test-session", "9780306406157", True)]
+
+    returned["isbn"] = "9780306406158"
+    fields, prices = worker.scan_with_opencode({"id": "job", "has_damage": True}, {"front": "Sample Book"})
+    assert fields["title"] == "Sample Book" and fields["isbn"] is None
+    assert prices == {"status": "not_found"} and len(pricing_requests) == 1

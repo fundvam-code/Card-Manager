@@ -189,11 +189,13 @@ function Catalog({account}: {account: Account}) {
 
   async function openRerun(id: string) {
     if (rerunState === 'saved' &&
-        !window.confirm('Создать новый черновик ИИ с нуля по сохранённым фотографиям?')) return
+        !window.confirm('Обработать сохранённые фото и обновить карточку?')) return
     setRerunBusy(true)
     setNotice('')
     try {
-      if (rerunState === 'saved') await api(`/scan/jobs/${id}/rerun`, {method: 'POST'})
+      if (rerunState === 'saved') await api(`/scan/jobs/${id}/rerun`, {
+        method: 'POST', body: JSON.stringify({auto_save: true}),
+      })
       setScanToOpen(id)
       setScanning(true)
     } catch (error) {
@@ -204,7 +206,7 @@ function Catalog({account}: {account: Account}) {
   }
 
   if (scanning) return <ScanPanel account={account} initialId={scanToOpen}
-    onClose={() => {setScanToOpen(null); setScanning(false)}}
+    onClose={() => {setScanToOpen(null); setScanning(false); setRevision(old => old + 1)}}
     onSaved={async id => {
       const item = await api<Stock>(`/catalog/items/${id}`)
       setEditing(item)
